@@ -1,147 +1,212 @@
 # CloudArchitect AI
 
-## Run the local assessment app
+CloudArchitect AI helps architects assess an existing Google Cloud application
+or plan its first deployment. It reads a local workspace, checks selected cloud
+resources, and produces a recommendation with evidence, architecture diagrams,
+access requirements, and rollout checks. A reviewer can ask follow-up questions,
+revise the proposal, and approve a specific version.
 
-For the assessment MVP, each reviewer runs the app locally, signs in with
-`gcloud auth application-default login`, and enters their own Vertex AI-enabled
-Google Cloud project in the app. Leave `GOOGLE_CLOUD_PROJECT` unset for this mode.
-For a managed installation, setting `GOOGLE_CLOUD_PROJECT` in the server
-environment makes the Gemini project read-only in the UI. A shared server uses
-its own configured credentials.
+The MVP has an approval-gated Cloud Run release path. The assessment flow was
+verified live on Google's public Flask sample. The artifact build, release, and
+rollout paths have automated tests with simulated cloud responses. A live
+staging rollout and application smoke test are still pending.
 
-For a dedicated review identity, ask the project administrator to create a
-tenant-specific assessment service account. Grant it only the read permissions
-needed in the application project and Gemini invocation access in the model
-project. Grant approved reviewers Service Account Token Creator on that account
-so they can configure keyless impersonation:
+## Run an assessment
 
-```bash
-gcloud auth application-default login --impersonate-service-account ASSESSMENT_SERVICE_ACCOUNT_EMAIL
-```
+### 1. Install and start
 
-In Streamlit, open **Google Cloud access preflight** to confirm the active
-identity and see which project-scoped checks it can run. Keep deployment
-permissions and credentials separate from the assessment identity.
-
-After approving a Cloud Run architecture, reviewers can prepare a deployment
-plan from an existing Cloud Deploy release. For in-app submission, configure
-`ASSESSMENT_DEPLOYER_SERVICE_ACCOUNT` and `ASSESSMENT_DEPLOYER_PROJECT_NUMBER`.
-The app requires separate confirmation of the specific rollout and target.
-
-### Optional API enablement
-
-To allow approved API changes in one sandbox project, configure
-`ASSESSMENT_EXECUTOR_PROJECT_NUMBER` and `ASSESSMENT_EXECUTOR_SERVICE_ACCOUNT`
-on the local app server. The executor requires `serviceusage.services.get`
-and `serviceusage.services.enable` in that project. The calling operator
-identity needs permission to impersonate the executor. The app checks for
-verified disabled APIs, displays the exact change, and requires explicit approval
-before submitting it. Set up a separate executor in each tenant project.
-
-Set `VERTEX_MODEL` to override the default model selection. Set `BRAVE_SEARCH_API_KEY` to
-retrieve Google Cloud documentation. `GOOGLE_CLOUD_LOCATION` defaults to `global`.
-
-From the repository root:
+You need Git, Python 3.14, [uv](https://docs.astral.sh/uv/), the Google Cloud CLI,
+and a project where your credentials can invoke a Gemini model through Vertex
+AI. Docker is needed for infrastructure provisioning and optional Kubeflow
+compilation.
 
 ```bash
+git clone git@github.com:mkuma93/cloud-architect.git
+cd cloud-architect
 uv sync --extra ui
+gcloud auth application-default login
 PYTHONPATH=src uv run --extra ui streamlit run streamlit_app.py --server.address 127.0.0.1
 ```
 
-Enter a local workspace folder and an architecture goal. Use **Plan a first
-deployment** for a greenfield assessment, with or without a folder.
-Selected workspace excerpts are sent to the configured
-Vertex AI model. The report stays in the browser session unless you download it.
-Deployment, rollout event handling, and GCS record storage are available through
-the assessment CLI.
+Open [Streamlit on localhost](http://127.0.0.1:8501). Each reviewer can use their
+own Gemini project. Set `GOOGLE_CLOUD_PROJECT` on a managed server to pin the
+Gemini project and make it read-only in the UI. That project pays for model
+calls. The **application project** is where the workload runs or will be
+deployed, and can be different.
 
-The **Architecture diagrams** panel renders the selected view with Archify.
-Install Node.js and Archify on the Streamlit server. The app detects
-`~/.codex/skills/archify/bin/archify.mjs` by default. To use an installation at
-another location, set `CLOUD_ARCHITECT_ARCHIFY_CLI` to the absolute path of
-`archify.mjs`. When Archify is unavailable, the panel renders the evidence
-diagram with Graphviz.
+| Optional setting | Effect |
+| --- | --- |
+| `VERTEX_MODEL` | Adds a server-configured model to the picker and selects it by default. |
+| `GOOGLE_CLOUD_LOCATION` | Vertex AI location. Defaults to `global`. |
+| `BRAVE_SEARCH_API_KEY` | Enables live Google Cloud documentation retrieval. You can alternatively upload a Brave key JSON under **App configuration**. |
 
-## Provision deployment infrastructure
+### 2. Load the workspace and generate the proposal
 
-After approving a Cloud Run architecture, the deployment panel checks the
-selected project and region for existing Cloud Deploy pipelines and releases.
-It offers pipeline and target creation when discovery confirms no active pipeline.
-If a pipeline exists, the panel offers its ready releases or the option to
-prepare a new release. **Refresh Cloud Deploy status** repeats the read-only check.
+1. Choose **Optimize existing infrastructure** or **Plan a first deployment**.
+2. Enter the **Local workspace folder**. On macOS, **Browse…** opens the local
+   folder picker when Streamlit runs on localhost. A first deployment can also
+   start from a goal and constraints.
+3. Enter the goal, optional question, and constraints. Select a Gemini project
+   and a model available to it.
+4. Optionally run **Google Cloud access preflight → Check assessment identity
+   and access** against the application project.
+5. Select **Generate proposal**. Review the current state, proposed architecture,
+   evidence, access gaps, and next actions. Use **Verify project requirements**
+   where offered to check live resources and IAM. API enablement, resource
+   existence, and runtime access have separate checks.
 
-The provisioning panel can prepare a Cloud Deploy delivery pipeline and Cloud Run target, a Vertex AI
-prediction endpoint, a managed Kubeflow pipeline run, or an App Engine application. The provisioning panel checks
-required platform APIs and offers the existing API approval flow when a required
-API is disabled. Review the generated infrastructure program and exact resource
-definitions before approving creation. App Engine application creation sets the
-project's App Engine region permanently.
+For a repeatable greenfield demo, use Google's public Cloud Run Flask sample.
+Run these commands from the parent directory of your CloudArchitect checkout.
 
-The Streamlit server needs a running Docker daemon and a trusted local Python
-image. The default is `python:3.12-alpine`. Set `ASSESSMENT_SANDBOX_IMAGE` to
-use a different locally available image, preferably pinned by digest. The
-generated program runs in a container with no network, host mounts, or Google
-Cloud credentials. The deployment adapter compares its output to the approved
-plan and submits only the matching resource definitions.
+```bash
+git clone --depth 1 --filter=blob:none --sparse https://github.com/GoogleCloudPlatform/python-docs-samples.git
+git -C python-docs-samples sparse-checkout set run/helloworld
+```
 
-Set `ASSESSMENT_DEPLOYER_SERVICE_ACCOUNT` and
-`ASSESSMENT_DEPLOYER_PROJECT_NUMBER` for the permitted project. The assessment
-identity must be allowed to impersonate that service account. Give the executor
-the resource read and create permissions for the platforms you intend to use.
-After a Cloud Deploy pipeline and target are ready, open **Prepare image and
-artifact bucket** to review a committed Git snapshot with a root Dockerfile.
-The approved operation checks the bucket and Docker repository, creates missing
-resources, and submits a regional Cloud Build if the reviewed image tag is
-absent. **Check image build** carries the resulting immutable digest and bucket
-into the release form. Existing images and buckets can also be supplied directly.
-Configure `ASSESSMENT_CLOUD_BUILD_SERVICE_ACCOUNT` with a dedicated build identity
-in the deployment project. Enable Cloud Build, Artifact Registry, and Cloud
-Storage. The deployer needs permission to act as the build identity and submit
-builds. The build identity needs source object read, image push, and log write
-access. A new service starts with internal ingress and uses the configured
-`ASSESSMENT_CLOUD_RUN_RUNTIME_SERVICE_ACCOUNT`.
-Review the generated Cloud Run manifest before approving release creation.
-The executor needs bucket metadata and bundle read/create access and Cloud
-Deploy release creation access. The Cloud Deploy render identity needs read
-access to the uploaded bundle.
+Enter the absolute path to `python-docs-samples/run/helloworld` as the workspace.
+Use the goal “Deploy this Flask sample as a low-cost managed HTTP service” and
+the constraint “Scale to zero when idle.” The live demo recommended a single
+Cloud Run service based on the route, dependencies, and Dockerfile.
 
-Once rendering succeeds, the app supplies the release, target, and expected
-revision for rollout review. Targets requiring Cloud Deploy approval can use a
-separate `ASSESSMENT_DEPLOY_APPROVER_SERVICE_ACCOUNT` with approval permission.
-The deployment panel checks the rollout state and expected Cloud Run revision.
-The release flow can prepare Cloud Run build artifacts as described above.
-Vertex AI endpoint provisioning and App Engine application creation are
-available in the provisioning panel. Deploying a model to a Vertex AI endpoint
-and deploying an App Engine application version are outside that panel's current scope.
+### 3. Review and approve
 
-For managed Kubeflow runs, upload a compiled KFP v2 JSON or YAML specification
-or use **Build from container stages** to compile a DAG from container images,
-commands, and dependencies. The compiler runs offline. Build its local image
-from the repository root:
+Use **Architecture conversation** to ask questions or supply missing
+requirements. When the app asks a question under a workflow step, use the
+inline **Send to conversation** form. Apply **Update proposal from conversation**
+when the new information warrants a revision. A revised proposal needs a new
+approval.
+
+Select **Approve this architecture** and **Download approved architecture** to
+save the reviewed JSON. Architecture approval records the decision. Cloud
+changes require separate approval of the resource plan, release, or rollout.
+
+Selected workspace excerpts are sent to the configured Vertex AI model. The
+Streamlit report remains in the session unless downloaded. For diagrams,
+install Node.js and Archify and set `CLOUD_ARCHITECT_ARCHIFY_CLI` to the path of
+`archify.mjs`, or use the default location
+`~/.codex/skills/archify/bin/archify.mjs`. The app falls back to a Graphviz
+evidence diagram when Archify is unavailable.
+
+## Deploy an approved Cloud Run architecture
+
+### Configure the staging project
+
+Use an isolated staging project for the first live rollout. Give the assessment
+identity the cloud read permissions it needs and use separate execution
+identities. For a dedicated assessment account, an authorized reviewer can
+obtain keyless credentials with
+`gcloud auth application-default login --impersonate-service-account ASSESSMENT_SERVICE_ACCOUNT_EMAIL`.
+
+Set the relevant values in the Streamlit server environment before starting it.
+
+| Setting | Purpose |
+| --- | --- |
+| `ASSESSMENT_DEPLOYER_SERVICE_ACCOUNT` | Dedicated deployer for reviewed provisioning, release, and rollout operations. |
+| `ASSESSMENT_DEPLOYER_PROJECT_NUMBER` | Numeric project boundary for the deployer. |
+| `ASSESSMENT_CLOUD_BUILD_SERVICE_ACCOUNT` | Dedicated build identity for the managed Docker build. |
+| `ASSESSMENT_CLOUD_RUN_RUNTIME_SERVICE_ACCOUNT` | Runtime identity for a new Cloud Run service. |
+| `ASSESSMENT_DEPLOY_APPROVER_SERVICE_ACCOUNT` | Separate identity for Cloud Deploy approval when the target requires it. |
+| `ASSESSMENT_EXECUTOR_SERVICE_ACCOUNT`, `ASSESSMENT_EXECUTOR_PROJECT_NUMBER` | Optional dedicated identity and numeric project boundary for approved API enablement. |
+| `ASSESSMENT_SANDBOX_IMAGE` | Trusted local Python image for offline provisioning. Defaults to `python:3.12-alpine`. |
+
+Have a project administrator grant account-specific impersonation and
+`actAs` permissions. Scope artifact permissions to the staging bucket and
+repository where possible. The build identity needs source-object read, image
+push, and log write access. Cloud Deploy's render and deploy identities need
+access to the release bundle and target. Configure those identities deliberately
+before deploying, since a target without an explicit execution account can use
+the project's default Compute Engine service account. Avoid project-wide IAM
+administration for the app and avoid granting broad rights to a default
+workload account. See [Cloud Build service account setup](https://docs.cloud.google.com/build/docs/securing-builds/configure-user-specified-service-accounts)
+and [Cloud Deploy service accounts](https://docs.cloud.google.com/deploy/docs/cloud-deploy-service-account).
+
+The project must expose the APIs used by the selected flow, including Cloud
+Resource Manager for project verification, IAM Service Account Credentials for
+impersonation, and the Cloud Deploy, Cloud Run, Cloud Build, Artifact Registry,
+and Cloud Storage APIs for a new Cloud Run release. The optional API executor
+requires `serviceusage.services.get` and `serviceusage.services.enable`. The
+app shows the exact verified API changes before submission. IAM grants are
+configured by an administrator.
+
+### Provision, release, and verify
+
+| Stage | What to do in Streamlit |
+| --- | --- |
+| Discover the pipeline | In **Deployment → Cloud Deploy status**, enter the application project and Cloud Deploy region, then select **Use this deployment scope**. Use **Refresh Cloud Deploy status** to repeat discovery. |
+| Provision if needed | Open **Create deployment infrastructure**, enter a resource ID, and select **Check provisioning API**. Review the proposed pipeline and target, then **Create approved resources**. If creation is pending, use **Continue approved infrastructure setup**. **Download infrastructure program** saves a plan generator and does not create cloud resources. |
+| Prepare the artifact | Select **Prepare a new release** if reusing a pipeline. For a new image, open **Prepare image and artifact bucket**, review the source snapshot and destinations, and approve preparation. The build path uses committed Git content with a root Dockerfile in the selected workspace. **Check image build** fills in the verified digest and bucket. You can also supply an existing digest and bucket. |
+| Prepare the release | Set the Cloud Run service name, review the generated manifest, create the approved release, and select **Check whether the release is ready**. A new service starts with internal ingress. |
+| Roll out | Select **Review deployment plan**, then **Approve and submit rollout**. If the target requires approval, use **Approve rollout in Cloud Deploy** with the configured approver. |
+| Verify | Select **Check rollout and revision** to verify the expected revision. Run an application smoke test from an authorized network and record the result before declaring the rollout successful. |
+
+For infrastructure creation, run Docker locally and pre-pull the configured
+sandbox image, for example `docker pull python:3.12-alpine`. The infrastructure
+generator runs offline without cloud credentials or host mounts. The cloud
+adapter checks that its output matches the approved plan before using the
+configured deployer. Container image builds run separately in Google Cloud
+Build.
+
+If **Create approved resources** is missing, check the warning beside the plan
+download. A missing deployment account or mismatched project number prevents
+execution. A server environment change requires restarting Streamlit. If release
+controls are missing, confirm that the pipeline and target are ready. Once
+release preparation is available, use **Deployment view** to switch between
+**Cloud Deploy status and infrastructure** and **Release and rollout**.
+
+## Other supported workflows
+
+- **Vertex AI and App Engine.** The provisioning panel can create a Vertex AI
+  endpoint or an App Engine application. Model deployment to an endpoint and
+  App Engine version deployment are outside this MVP. App Engine application
+  creation fixes the project's App Engine region.
+- **Managed Kubeflow v2.** Upload a compiled JSON or YAML spec or use **Build
+  from container stages** to compile a DAG offline. Configure
+  `ASSESSMENT_PIPELINE_RUN_SERVICE_ACCOUNT` and
+  `ASSESSMENT_PIPELINE_OUTPUT_ROOT` for approved submission. The pipeline
+  identity must be separate from the deployer. Scheduling and completion
+  monitoring are separate.
+- **CLI and rollout events.** The CLI can run assessments, handle a supplied
+  Cloud Deploy Pub/Sub notification, and store records in a configured GCS
+  bucket. It does not provision or subscribe the Pub/Sub delivery infrastructure.
 
 ```bash
 docker build -t cloudarchitect-kfp-compiler:2.15.2 - < Dockerfile.kfp-compiler
+PYTHONPATH=src uv run python -m cloud_architect.assessment --help
 ```
 
-Set `ASSESSMENT_KFP_COMPILER_IMAGE` if you use a different local compiler image.
-The app offers both compiled formats for download and can pass the result
-directly to the pipeline-run review. Provide runtime parameters and a Cloud
-Storage output root before submitting a run. Configure
-`ASSESSMENT_PIPELINE_RUN_SERVICE_ACCOUNT` and `ASSESSMENT_PIPELINE_OUTPUT_ROOT`
-on the server. The configured execution account must be separate from the
-deployment executor. The tool reviews the inline compiled specification and
-submits one pipeline job after approval. Schedule creation and pipeline completion
-monitoring are separate from submission.
+Override the compiler image with `ASSESSMENT_KFP_COMPILER_IMAGE`. For an
+assessment from the CLI, set `GOOGLE_CLOUD_PROJECT` and `VERTEX_MODEL`, then run:
 
-## Update model prompts
+```bash
+PYTHONPATH=src uv run python -m cloud_architect.assessment /path/to/workspace \
+  --goal "Evaluate the current architecture and recommend a deployment target"
+```
 
-Edit `src/cloud_architect/assessment/prompt_registry.json` or set
-`CLOUDARCHITECT_PROMPT_REGISTRY` to an operator-managed copy. Each entry has
-editable `instructions` and a `version`. Bump the version when you change the
-instructions, keep the registry in version control, and restart the app.
-Assessment JSON includes the active version and content digest for every prompt.
+Set `ASSESSMENT_RECORD_BUCKET`, `ASSESSMENT_TENANT_PROJECT_NUMBER`,
+`ASSESSMENT_APPLICATION`, and `ASSESSMENT_VERSION` to enable CLI record storage.
+Use a dedicated tenant bucket and appropriate IAM. The CLI checks the tenant
+project and namespaces records by application and version, with dated
+assessment recommendations.
 
-The registry covers orchestration planning and recommendations, the workspace
-expert and citation retry, rollout diagnostics, conversation, and revisions.
-Response schemas, citation validation, deployment approval, and tool scopes
-remain in code. Deployment submission and monitoring checks do not call a model.
+## Read and test the code
+
+1. `streamlit_app.py` handles workspace input, review, and deployment controls.
+2. `src/cloud_architect/services/workspace.py`, `workspace_loader.py`, and
+   `hybrid_index.py` open, read, and index workspace evidence.
+3. `src/cloud_architect/assessment/orchestrator.py`, `planner.py`, and
+   `workspace_expert.py` coordinate the assessment and evidence gathering.
+4. `src/cloud_architect/assessment/validation.py` defines reports and checks
+   citation references.
+5. `src/cloud_architect/assessment/provisioning_agent.py`,
+   `release_artifacts.py`, `cloud_run_release.py`, `deployment_agent.py`,
+   and `rollout_monitor.py` implement reviewed cloud operations and verification.
+
+Tune prompts in `src/cloud_architect/assessment/prompt_registry.json` or set
+`CLOUDARCHITECT_PROMPT_REGISTRY` to an operator-managed copy. Bump the prompt
+version when changing instructions. Assessment JSON records each active
+prompt's version and content digest. Schemas and approval checks are enforced
+in code.
+
+```bash
+PYTHONPATH=src uv run --extra ui pytest -q
+```
