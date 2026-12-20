@@ -76,9 +76,10 @@ inline **Send to conversation** form. Apply **Update proposal from conversation*
 when the new information warrants a revision. A revised proposal needs a new
 approval.
 
-Select **Approve this architecture** and **Download approved architecture** to
-save the reviewed JSON. Architecture approval records the decision. Cloud
-changes require separate approval of the resource plan, release, or rollout.
+Select **Approve this architecture** to open the **Deployment** tab. Return to
+**Proposal** and select **Download approved architecture** to save the reviewed
+JSON. Cloud changes require separate approval of the resource plan, release, or
+rollout.
 
 Selected workspace excerpts are sent to the configured Vertex AI model. The
 Streamlit report remains in the session unless downloaded. For diagrams,
@@ -88,6 +89,33 @@ install Node.js and Archify and set `CLOUD_ARCHITECT_ARCHIFY_CLI` to the path of
 evidence diagram when Archify is unavailable.
 
 ## Deploy an approved Cloud Run architecture
+
+### Map service accounts by project and application
+
+Copy [the example profile](deployment-profiles.example.toml) to
+`.streamlit/deployments.toml` or point `CLOUDARCHITECT_DEPLOYMENT_CONFIG` at
+an administrator-managed TOML file. Add a `[[profiles]]` entry for each
+project/application pair. After architecture approval, select **Deployment
+project and application**. The profile fixes the project number, region,
+pipeline and target, Cloud Run service, and artifact destinations for that
+deployment. It also selects the deployer, builder, Cloud Deploy runner,
+runtime, and optional API executor and rollout approver.
+
+The project administrator creates the service accounts in Google Cloud and
+enters their email addresses in the config. Existing dedicated accounts can
+be reused across application profiles when their IAM grants cover those
+applications. Within one profile, each execution role uses a separate account,
+and the Cloud Build account belongs to the deployment project. Profiles map
+identities and resources. Google Cloud IAM still authorizes the operations.
+Keep the file server-managed and out of version control. Reviewers should have
+access only to the profiles intended for that installation.
+
+For a new Cloud Deploy target, the app uses the profile's runner and artifact
+bucket for rendering and deployment. For an existing target, set both its
+`RENDER` and `DEPLOY` execution identities to the profile runner. Cloud Run
+profiles prepare a new reviewed release from the configured image and target.
+The original single-project environment setup remains available when no
+profile file is configured.
 
 ### Configure the staging project
 
@@ -136,7 +164,7 @@ configured by an administrator.
 | Provision if needed | Open **Create deployment infrastructure**, enter a resource ID, and select **Check provisioning API**. Review the proposed pipeline and target, then **Create approved resources**. If creation is pending, use **Continue approved infrastructure setup**. **Download infrastructure program** saves a plan generator and does not create cloud resources. |
 | Prepare the artifact | Select **Prepare a new release** if reusing a pipeline. For a new image, open **Prepare image and artifact bucket**, review the source snapshot and destinations, and approve preparation. The build path uses committed Git content with a root Dockerfile in the selected workspace. **Check image build** fills in the verified digest and bucket. You can also supply an existing digest and bucket. |
 | Prepare the release | Set the Cloud Run service name, review the generated manifest, create the approved release, and select **Check whether the release is ready**. A new service starts with internal ingress. |
-| Roll out | Select **Review deployment plan**, then **Approve and submit rollout**. If the target requires approval, use **Approve rollout in Cloud Deploy** with the configured approver. |
+| Roll out | Review the automatically populated release, target, rollout ID, and Cloud Run revision, then select **Approve and submit rollout**. If the target requires approval, use **Approve rollout in Cloud Deploy** with the configured approver. |
 | Verify | Select **Check rollout and revision** to verify the expected revision. Run an application smoke test from an authorized network and record the result before declaring the rollout successful. |
 
 For infrastructure creation, run Docker locally and pre-pull the configured
@@ -152,6 +180,39 @@ execution. A server environment change requires restarting Streamlit. If release
 controls are missing, confirm that the pipeline and target are ready. Once
 release preparation is available, use **Deployment view** to switch between
 **Cloud Deploy status and infrastructure** and **Release and rollout**.
+
+## Provision with Terraform
+
+For a Cloud Run deployment profile, Terraform can manage the recommended
+Cloud Deploy pipeline and its target. Cloud Build and Cloud Deploy still
+handle the image and release. The app generates the configuration from the
+reviewed resource plan and selected profile.
+
+1. Install the Terraform CLI on the Streamlit server and put it on `PATH`.
+   The generated configuration pins the Google provider.
+2. Set `terraform_state_bucket` in the [deployment profile](deployment-profiles.example.toml).
+   Use a pre-existing, private bucket in the same project, separate from the
+   release artifact bucket. Enable object versioning for state recovery and
+   give the deployer bucket metadata access and the object permissions needed
+   to read and write state and acquire and release its lock. State is scoped
+   to the project number, application, region, and pipeline.
+3. Approve the architecture. Choose the profile, open **Create deployment
+   infrastructure**, verify the APIs, and choose **Terraform** under
+   **Provisioning method**.
+4. Select **Generate Terraform plan**, review its changes, and explicitly
+   approve **Apply approved Terraform plan**. The app applies the same saved
+   plan file. If the profile or plan changes, generate and review a new plan.
+   Successful apply hands the provisioned target to the existing release flow.
+
+The app blocks deletion, replacement, and changes to resources outside the
+generated Terraform configuration. If an existing pipeline or target was
+created outside this state's ownership, an administrator must import it into
+the intended Terraform state before using this flow. Terraform applies run
+on the Streamlit server using the profile's impersonated deployer. The server
+keeps binary plans in a private temporary directory and does not offer them
+as downloads. Cloud account creation, IAM bootstrap, and the state bucket
+remain administrator setup. The tool does not execute Terraform code taken
+from a user workspace or generated by the model.
 
 ## Other supported workflows
 

@@ -171,6 +171,12 @@ def test_greenfield_assessment_form_runs_graph_and_displays_report(tmp_path, mon
         "cloud_architect.assessment.deployment_discovery.discover_ready_releases",
         lambda pipeline: {release_name: ["staging"]} if release_present else {},
     )
+    existing_revision = "projects/demo/locations/us-central1/services/api/revisions/api-v1"
+    rendered_revisions = []
+    monkeypatch.setattr(
+        "cloud_architect.assessment.deployment_discovery.read_rendered_cloud_run_revision",
+        lambda release, target: rendered_revisions[-1] if rendered_revisions else "",
+    )
     from cloud_architect.assessment.cloud_run_release import (
         CloudRunReleasePlan,
         _release_manifest,
@@ -196,6 +202,10 @@ def test_greenfield_assessment_form_runs_graph_and_displays_report(tmp_path, mon
 
     monkeypatch.setattr("cloud_architect.assessment.cloud_run_release.discover_single_release_target", lambda _: "staging")
     monkeypatch.setattr("cloud_architect.assessment.cloud_run_release.prepare_cloud_run_release", prepare_release)
+    monkeypatch.setattr(
+        "cloud_architect.assessment.cloud_run_release.list_release_buckets",
+        lambda project: ["approved-bucket", "another-bucket"],
+    )
     monkeypatch.setattr("cloud_architect.assessment.cloud_run_release.submit_cloud_run_release", create_release)
     monkeypatch.setattr("cloud_architect.assessment.cloud_run_release.read_release_state", lambda _: ("SUCCEEDED", True))
     from cloud_architect.assessment.deployment_agent import SubmittedRollout
@@ -214,7 +224,10 @@ def test_greenfield_assessment_form_runs_graph_and_displays_report(tmp_path, mon
     monkeypatch.setattr("cloud_architect.assessment.deployment_agent.submit_reviewed_rollout", submit)
     monkeypatch.setattr(
         "cloud_architect.assessment.deployment_agent.read_rollout_status",
-        lambda receipt: {"state": "SUCCEEDED", "expected_revision": receipt.expected_revision, "verified": True},
+        lambda receipt: {
+            "state": "PENDING_APPROVAL" if receipt.expected_revision == existing_revision else "SUCCEEDED",
+            "expected_revision": receipt.expected_revision, "verified": receipt.expected_revision != existing_revision,
+        },
     )
     provisioned = []
 
@@ -297,7 +310,9 @@ def test_greenfield_assessment_form_runs_graph_and_displays_report(tmp_path, mon
     assert row["Resource"] == "run.googleapis.com"
     assert row["Current access"] == "Disabled" and row["Required access"] == "API enabled"
     assert row["Next action"] == "Review API enablement"
+    assert all(tab.label != "Deployment" for tab in app.tabs)
     next(button for button in app.button if button.label == "Approve this architecture").click().run()
+    assert {"Proposal", "Deployment"} <= {tab.label for tab in app.tabs}
     assert json.loads(app.session_state["approved_assessment"])["recommended_deployment_target"]["resource_id"] == "api"
     assert any("Version 1 · Approved" in item.value for item in app.success)
     assert any(item.value == "Unresolved deployment requirements for api" for item in app.warning)
@@ -362,29 +377,29 @@ def test_greenfield_assessment_form_runs_graph_and_displays_report(tmp_path, mon
     assert next(field for field in app.selectbox if field.label == "Ready release").value == release_name
     assert next(field for field in app.selectbox if field.label == "Release target").value == "staging"
     assert all(field.label != "Infrastructure to create" for field in app.selectbox)
-    assert next(field for field in app.text_input if field.label == "Cloud Deploy release resource name").value == release_name
-    assert next(field for field in app.text_input if field.label == "Cloud Deploy target ID").value == "staging"
-    next(button for button in app.button if button.label == "Review deployment plan").click().run()
-    assert {message.value.split(":", 1)[0] for message in app.error} == {"Expected revision"}
-    assert not submissions
-    for label, value in {
-        "New rollout ID": "v1-staging",
-        "Expected Cloud Run revision resource name": "projects/demo/locations/us-central1/services/api/revisions/api-v1",
-    }.items():
-        next(field for field in app.text_input if field.label == label).set_value(value)
-    next(button for button in app.button if button.label == "Review deployment plan").click().run()
+    assert all(field.label != "Expected Cloud Run revision resource name" for field in app.text_input)
+    assert all(button.label != "Approve and submit rollout" for button in app.button)
+    rendered_revisions.append(existing_revision)
+    next(button for button in app.button if button.label == "Recheck rendered revision").click().run()
+    assert any(item.value == f"Expected revision: {existing_revision}" for item in app.text)
+    assert all(button.label != "Review deployment plan" for button in app.button)
     assert not submissions
     next(button for button in app.button if button.label == "Approve and submit rollout").click().run()
     assert not submissions
     next(item for item in app.checkbox if item.label.startswith("I approve submitting")).check()
     next(button for button in app.button if button.label == "Approve and submit rollout").click().run()
     assert len(submissions) == 1 and submissions[0].target_id == "staging"
+    next(button for button in app.button if button.label == "Check rollout and revision").click().run()
+    assert any("separate approval before deployment starts" in item.value for item in app.info)
+    assert any(link.proto.label == "Open rollout in Cloud Deploy" for link in app.get("link_button"))
     next(button for button in app.button if button.label == "Prepare a new release").click().run()
     for label, value in {
         "Which Cloud Run service should receive this release?": "api",
-        "Which project bucket should store the release bundle?": "approved-bucket",
     }.items():
         next(field for field in app.text_input if field.label == label).set_value(value)
+    bucket = next(field for field in app.selectbox if field.label == "Which project bucket should store the release bundle?")
+    assert set(bucket.options) == {"approved-bucket", "another-bucket"}
+    bucket.set_value("approved-bucket")
     next(button for button in app.button if button.label == "Review generated release").click().run()
     next(button for button in app.button if button.label == "Create approved release").click().run()
     assert not created_releases
@@ -394,7 +409,6 @@ def test_greenfield_assessment_form_runs_graph_and_displays_report(tmp_path, mon
     assert all(button.label != "Approve and submit rollout" for button in app.button)
     next(button for button in app.button if button.label == "Check whether the release is ready").click().run()
     assert any(item.value == "2. Release rendered for the selected target." for item in app.success)
-    next(button for button in app.button if button.label == "Review deployment plan").click().run()
     next(item for item in app.checkbox if item.label.startswith("I approve submitting")).check()
     next(button for button in app.button if button.label == "Approve and submit rollout").click().run()
     assert len(submissions) == 2

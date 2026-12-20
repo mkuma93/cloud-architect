@@ -9,3 +9,5 @@ __pycache__/
 .streamlit/secrets.toml
 output/
 scripts/run_staging_streamlit.sh
+
+.streamlit/deployments.toml

@@ -1,0 +1,27 @@
+# Copy to .streamlit/deployments.toml and replace the sample values.
+# Alternatively, set CLOUDARCHITECT_DEPLOYMENT_CONFIG to a server-managed file.
+# Use service account email addresses. Authentication still uses ADC.
+[[profiles]]
+application = "greeting-staging"
+project = "my-staging-project"
+project_number = "123456789012"
+region = "asia-south1"
+
+# For the MVP, use the same resource ID for the pipeline and its sole target.
+pipeline = "greeting-staging"
+cloud_run_service = "greeting-staging"
+artifact_bucket = "my-staging-project-deploy-artifacts"
+artifact_repository = "staging-repo"
+image_name = "greeting"
+# Optional. Pre-create a separate private, versioned bucket in this project.
+# terraform_state_bucket = "my-staging-project-terraform-state"
+
+deployer = "cloud-architect-deployer@my-staging-project.iam.gserviceaccount.com"
+builder = "cloud-architect-builder@my-staging-project.iam.gserviceaccount.com"
+runner = "cloud-architect-runner@my-staging-project.iam.gserviceaccount.com"
+runtime = "cloud-architect-runtime@my-staging-project.iam.gserviceaccount.com"
+# Optional identities for API enablement and in-app Cloud Deploy approval.
+# api_executor = "cloud-architect-api-executor@my-staging-project.iam.gserviceaccount.com"
+# approver = "cloud-architect-approver@my-staging-project.iam.gserviceaccount.com"
+
+# Add another [[profiles]] block for each additional project/application pair.

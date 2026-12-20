@@ -13,6 +13,23 @@ LOCATION = "projects/demo-project/locations/us-central1"
 IMAGE = "us-central1-docker.pkg.dev/demo-project/apps/api@sha256:" + "a" * 64
 
 
+def test_release_image_tag_resolves_to_immutable_digest(monkeypatch):
+    @contextmanager
+    def reader(_scope):
+        def get(url):
+            assert url.endswith("/repositories/apps/packages/api/tags/staging")
+            return {"version": f"{LOCATION}/repositories/apps/packages/api/versions/sha256:" + "a" * 64}
+
+        yield get
+
+    monkeypatch.setattr(release, "cloud_reader", reader)
+    image_path = IMAGE.split("@", 1)[0]
+    assert release.resolve_release_image(f"{image_path}:staging", "demo-project") == IMAGE
+    assert release.resolve_release_image(IMAGE, "demo-project") == IMAGE
+    with pytest.raises(ValueError, match="existing Artifact Registry tag"):
+        release.resolve_release_image(image_path, "demo-project")
+
+
 def prepare(monkeypatch):
     source = {
         "metadata": {"name": "api", "resourceVersion": "123"},
@@ -67,6 +84,8 @@ def test_release_bundle_preserves_cloud_run_runtime_and_creates_no_rollout(monke
                 raise DeploymentRequestError(404)
             if url.endswith("/b/approved-bucket"):
                 return {"projectNumber": "123"}
+            if "/services/api" in url:
+                pytest.fail("Cloud Run service revalidation should use the assessment identity")
             return get_config(url)
 
         yield call

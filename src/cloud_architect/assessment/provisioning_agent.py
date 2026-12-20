@@ -118,6 +118,8 @@ class ProvisioningPlan(BaseModel):
     executor: str
     project_number: Annotated[str, StringConstraints(pattern=r"^[0-9]+$")]
     pipeline_run: PipelineRun | None = None
+    cloud_deploy_runner: str | None = None
+    cloud_deploy_artifact_bucket: str | None = None
 
     @model_validator(mode="after")
     def validate_platform(self):
@@ -127,6 +129,15 @@ class ProvisioningPlan(BaseModel):
             raise ValueError("Pipeline inputs are required only for a Vertex AI pipeline run.")
         if self.pipeline_run and self.pipeline_run.service_account == self.executor:
             raise ValueError("Use a separate execution identity for pipeline components.")
+        if self.cloud_deploy_runner or self.cloud_deploy_artifact_bucket:
+            if self.platform != "cloud_deploy" or not (self.cloud_deploy_runner and self.cloud_deploy_artifact_bucket):
+                raise ValueError("Set both a runner and artifact bucket for a Cloud Deploy target.")
+            if not re.fullmatch(r"[a-z0-9-]+@[a-z0-9.-]+\.iam\.gserviceaccount\.com", self.cloud_deploy_runner):
+                raise ValueError("Set a valid Cloud Deploy runner account.")
+            if self.cloud_deploy_runner == self.executor:
+                raise ValueError("Use a Cloud Deploy runner separate from the deployer.")
+            if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]", self.cloud_deploy_artifact_bucket):
+                raise ValueError("Set a valid Cloud Deploy artifact bucket name.")
         return self
 
     @property
@@ -160,11 +171,20 @@ class ProvisioningPlan(BaseModel):
         target_id = self.resource_id
         target = f"{parent}/targets/{target_id}"
         pipeline = f"{parent}/deliveryPipelines/{self.resource_id}"
+        target_body = {"name": target, "run": {"location": parent}, "requireApproval": True}
+        if self.cloud_deploy_runner:
+            target_body["executionConfigs"] = [{
+                "usages": ["RENDER", "DEPLOY"],
+                "defaultPool": {
+                    "serviceAccount": self.cloud_deploy_runner,
+                    "artifactStorage": f"gs://{self.cloud_deploy_artifact_bucket}/cloudarchitect/rendered",
+                },
+            }]
         return [
             {
                 "api": CLOUD_DEPLOY_API, "collection": f"{parent}/targets", "name": target,
                 "params": {"targetId": target_id, "requestId": str(uuid5(NAMESPACE_URL, self.id + "/target"))},
-                "body": {"name": target, "run": {"location": parent}, "requireApproval": True},
+                "body": target_body,
             },
             {
                 "api": CLOUD_DEPLOY_API, "collection": f"{parent}/deliveryPipelines", "name": pipeline,

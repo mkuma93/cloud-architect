@@ -9,7 +9,7 @@ import tarfile
 from collections.abc import Callable
 from hashlib import sha256
 from typing import Annotated
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 from uuid import NAMESPACE_URL, uuid5
 
 from pydantic import BaseModel, ConfigDict, StringConstraints, model_validator
@@ -17,14 +17,20 @@ from pydantic import BaseModel, ConfigDict, StringConstraints, model_validator
 from .access_checks import CloudReadError, cloud_reader
 from .deployment_agent import (
     CLOUD_DEPLOY_API,
+    PART,
     DeploymentRequestError,
     deployment_request,
     require_deployment_project,
 )
+from .deployment_config import DeploymentProfile
 from .deployment_discovery import PIPELINE, READ_ONLY
 from .provisioning_agent import ResourceID
 
 IMAGE = r"[a-zA-Z0-9][a-zA-Z0-9._:/-]*@sha256:[a-f0-9]{64}"
+TAGGED_ARTIFACT_IMAGE = re.compile(
+    rf"(?P<location>{PART})-docker\.pkg\.dev/(?P<project>{PART})/(?P<repository>{PART})/"
+    r"(?P<package>[a-z0-9][a-z0-9._-]*(?:/[a-z0-9][a-z0-9._-]*)*):(?P<tag>[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})"
+)
 BUCKET = r"[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]"
 RUN_LOCATION = re.compile(r"projects/([a-z0-9-]+)/locations/([a-z0-9-]+)")
 SERVER_ANNOTATIONS = {
@@ -34,6 +40,53 @@ SERVER_ANNOTATIONS = {
     "run.googleapis.com/urls", "serving.knative.dev/creator", "serving.knative.dev/lastModifier",
     "run.googleapis.com/creator", "run.googleapis.com/lastModifier",
 }
+
+
+def list_release_buckets(project: str) -> list[str]:
+    """List bucket names in the deployment project using the assessment identity."""
+    if not re.fullmatch(PART, project):
+        raise ValueError("Enter a valid deployment project.")
+    params = {"project": project, "fields": "items(name),nextPageToken"}
+    names = set()
+    with cloud_reader(READ_ONLY) as get:
+        for _ in range(10):
+            page = get(f"https://storage.googleapis.com/storage/v1/b?{urlencode(params)}")
+            names.update(
+                name for item in page.get("items", [])
+                if (name := item.get("name")) and re.fullmatch(BUCKET, name)
+            )
+            if not (token := page.get("nextPageToken")):
+                return sorted(names)
+            params["pageToken"] = token
+    raise RuntimeError("The project bucket listing exceeded the available page limit.")
+
+
+def resolve_release_image(image: str, project: str) -> str | None:
+    if not image or re.fullmatch(IMAGE, image):
+        return image or None
+    match = TAGGED_ARTIFACT_IMAGE.fullmatch(image)
+    if not match:
+        raise ValueError(
+            "Enter an image with an existing Artifact Registry tag (for example, :staging) or a full "
+            "@sha256 digest. If you are building a new image, use Check image build to fill in the digest."
+        )
+    if match["project"] != project:
+        raise ValueError("Use a tagged image from the deployment project, or supply the full immutable image digest.")
+    package = (
+        f"projects/{project}/locations/{match['location']}/repositories/{match['repository']}/"
+        f"packages/{quote(match['package'], safe='')}"
+    )
+    try:
+        with cloud_reader(READ_ONLY) as get:
+            version = get(f"https://artifactregistry.googleapis.com/v1/{package}/tags/{match['tag']}").get("version", "")
+    except CloudReadError as exc:
+        if exc.status == 404:
+            raise ValueError("Artifact Registry could not find that image tag. Push the image or use a build that succeeded.") from exc
+        raise
+    digest = version.removeprefix(f"{package}/versions/")
+    if not re.fullmatch(r"sha256:[a-f0-9]{64}", digest):
+        raise ValueError("Artifact Registry did not return a usable digest for that tag.")
+    return f"{image.rsplit(':', 1)[0]}@{digest}"
 
 
 class ReleaseInputs(BaseModel):
@@ -50,11 +103,13 @@ class ReleaseInputs(BaseModel):
 
     @model_validator(mode="after")
     def validate_new_service(self):
-        if self.create_service and (
-            not self.image or not self.runtime_account
-            or not re.fullmatch(r"[a-z0-9-]+@[a-z0-9.-]+\.iam\.gserviceaccount\.com", self.runtime_account)
-        ):
-            raise ValueError("A new service needs an immutable image and a configured Cloud Run runtime account.")
+        if self.create_service:
+            if not self.runtime_account or not re.fullmatch(
+                r"[a-z0-9-]+@[a-z0-9.-]+\.iam\.gserviceaccount\.com", self.runtime_account,
+            ):
+                raise ValueError("Configure ASSESSMENT_CLOUD_RUN_RUNTIME_SERVICE_ACCOUNT for the new Cloud Run service.")
+            if not self.image:
+                raise ValueError("The new Cloud Run service needs a built image. Use Check image build or enter a pushed image tag.")
         return self
 
     @property
@@ -143,7 +198,9 @@ def _release_manifest(service: dict, inputs: ReleaseInputs, revision: str) -> di
     }
 
 
-def _pipeline_location(inputs: ReleaseInputs, get: Callable[[str], dict]) -> str:
+def _pipeline_location(
+    inputs: ReleaseInputs, get: Callable[[str], dict], profile: DeploymentProfile | None = None,
+) -> str:
     pipeline = get(f"{CLOUD_DEPLOY_API}/{inputs.pipeline}")
     stages = pipeline.get("serialPipeline", {}).get("stages", [])
     if pipeline.get("suspended") or len(stages) != 1 or stages[0].get("targetId") != inputs.target:
@@ -152,6 +209,25 @@ def _pipeline_location(inputs: ReleaseInputs, get: Callable[[str], dict]) -> str
     location = target.get("run", {}).get("location", "")
     if not RUN_LOCATION.fullmatch(location):
         raise ValueError("The selected Cloud Deploy target is missing its Cloud Run location.")
+    if profile:
+        if (
+            inputs.pipeline != profile.pipeline_name or inputs.target != profile.pipeline
+            or location != f"projects/{profile.project}/locations/{profile.region}"
+            or inputs.bucket != profile.artifact_bucket or inputs.service != profile.cloud_run_service
+        ):
+            raise ValueError("The release destination and artifact bucket must match the deployment profile.")
+        if inputs.image and inputs.image.split("@", 1)[0] != profile.image_path:
+            raise ValueError("The selected image must match the deployment profile's Artifact Registry image.")
+        usages = set()
+        for config in target.get("executionConfigs", []):
+            pool = config.get("defaultPool") or config.get("privatePool") or {}
+            account = config.get("serviceAccount") or pool.get("serviceAccount")
+            storage = config.get("artifactStorage") or pool.get("artifactStorage") or ""
+            bucket = storage.removeprefix("gs://").split("/", 1)[0]
+            if account == profile.runner and bucket == profile.artifact_bucket:
+                usages.update(config.get("usages", []))
+        if not {"RENDER", "DEPLOY"} <= usages:
+            raise ValueError("Configure the target's render and deploy operations to use the profile's runner and artifact bucket.")
     return location
 
 
@@ -175,9 +251,13 @@ def read_release_state(plan: CloudRunReleasePlan) -> tuple[str, bool]:
     with cloud_reader(READ_ONLY) as get:
         release = get(f"{CLOUD_DEPLOY_API}/{plan.release_name}")
     state = release.get("renderState", "Unknown")
-    target_state = release.get("targetRenders", {}).get(plan.inputs.target, {}).get("renderingState")
+    target_render = release.get("targetRenders", {}).get(plan.inputs.target, {})
+    target_state = target_render.get("renderingState")
     if release.get("abandoned"):
         return "Abandoned", False
+    rendered_revision = target_render.get("metadata", {}).get("cloudRun", {}).get("revision")
+    if rendered_revision and rendered_revision != plan.expected_revision:
+        raise ValueError(f"Cloud Deploy rendered {rendered_revision}, which differs from the reviewed revision.")
     return state, state == "SUCCEEDED" and target_state == "SUCCEEDED"
 
 
@@ -204,9 +284,9 @@ def _service_template(inputs: ReleaseInputs, location: str, get: Callable[[str],
     return service
 
 
-def prepare_cloud_run_release(inputs: ReleaseInputs) -> CloudRunReleasePlan:
+def prepare_cloud_run_release(inputs: ReleaseInputs, *, profile: DeploymentProfile | None = None) -> CloudRunReleasePlan:
     with cloud_reader(READ_ONLY) as get:
-        location = _pipeline_location(inputs, get)
+        location = _pipeline_location(inputs, get, profile)
         service_url = _service_url(location, inputs.service)
         service = _service_template(inputs, location, get)
         if inputs.image is None:
@@ -224,6 +304,8 @@ def prepare_cloud_run_release(inputs: ReleaseInputs) -> CloudRunReleasePlan:
             if not re.fullmatch(IMAGE, digest):
                 raise ValueError("The ready revision did not return an immutable image. Enter the container image digest.")
             inputs = inputs.model_copy(update={"image": digest})
+            if profile and digest.split("@", 1)[0] != profile.image_path:
+                raise ValueError("The ready revision uses a different image. Enter a digest from the deployment profile.")
     revision = f"{inputs.service[:45].rstrip('-')}-{sha256(inputs.model_dump_json().encode()).hexdigest()[:12]}"
     if not revision.startswith(f"{inputs.service}-"):
         raise ValueError("Use a Cloud Run service name of at most 45 characters for generated revision names.")
@@ -254,17 +336,21 @@ def release_bundle(plan: CloudRunReleasePlan) -> bytes:
 
 def submit_cloud_run_release(
     plan: CloudRunReleasePlan, approval_id: str, executor: str, permitted_project: str,
+    *, profile: DeploymentProfile | None = None,
 ) -> dict:
     if approval_id != plan.id:
         raise ValueError("Approval must match the reviewed release.")
+    if profile and (executor, permitted_project) != (profile.deployer, profile.project_number):
+        raise ValueError("Use the deployer and project number from the selected deployment profile.")
     request_id = str(uuid5(NAMESPACE_URL, plan.id))
     inputs = plan.inputs
-    if inputs.create_service and inputs.runtime_account != os.getenv("ASSESSMENT_CLOUD_RUN_RUNTIME_SERVICE_ACCOUNT", "").strip():
+    runtime = profile.runtime if profile else os.getenv("ASSESSMENT_CLOUD_RUN_RUNTIME_SERVICE_ACCOUNT", "").strip()
+    if inputs.create_service and inputs.runtime_account != runtime:
         raise ValueError("The first-deployment runtime identity must match the server-configured account.")
     with deployment_request(executor, permitted_project) as request:
         require_deployment_project(inputs.project, permitted_project, request)
         require_deployment_project(plan.run_location.split("/")[1], permitted_project, request)
-        if _pipeline_location(inputs, lambda url: request("GET", url)) != plan.run_location:
+        if _pipeline_location(inputs, lambda url: request("GET", url), profile) != plan.run_location:
             raise ValueError("The pipeline target changed. Prepare and approve a new release plan.")
         try:
             existing = request("GET", f"{CLOUD_DEPLOY_API}/{plan.release_name}")
@@ -275,7 +361,8 @@ def submit_cloud_run_release(
             if existing.get("skaffoldConfigUri") != plan.bundle_uri:
                 raise ValueError("This release ID already refers to a different bundle. Choose a new release ID.")
             return {"release": plan.release_name, "state": existing.get("renderState", "Unknown")}
-        current = _service_template(inputs, plan.run_location, lambda url: request("GET", url))
+        with cloud_reader(READ_ONLY) as get:
+            current = _service_template(inputs, plan.run_location, get)
         if json.dumps(_release_manifest(current, inputs, plan.revision), sort_keys=True) != plan.manifest_json:
             raise ValueError("The service configuration changed. Prepare and approve a new release plan.")
         bucket = request("GET", f"https://storage.googleapis.com/storage/v1/b/{inputs.bucket}")

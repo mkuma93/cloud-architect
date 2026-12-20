@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import subprocess
 import sys
 from collections import Counter
@@ -11,7 +12,7 @@ from functools import partial
 from hashlib import sha256
 from pathlib import Path
 from time import monotonic
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid5
 
 import streamlit as st
 import streamlit.components.v1 as components
@@ -28,9 +29,11 @@ from cloud_architect.assessment.api_enablement import (
 from cloud_architect.assessment.cloud_run_release import (
     ReleaseInputs,
     discover_single_release_target,
+    list_release_buckets,
     prepare_cloud_run_release,
     read_release_state,
     release_bundle,
+    resolve_release_image,
     submit_cloud_run_release,
 )
 from cloud_architect.assessment.conversation import ConversationReply
@@ -40,10 +43,15 @@ from cloud_architect.assessment.deployment_agent import (
     read_rollout_status,
     submit_reviewed_rollout,
 )
+from cloud_architect.assessment.deployment_config import (
+    DeploymentProfile,
+    load_deployment_profiles,
+)
 from cloud_architect.assessment.deployment_discovery import (
     CloudDeployDisabled,
     discover_delivery_pipelines,
     discover_ready_releases,
+    read_rendered_cloud_run_revision,
 )
 from cloud_architect.assessment.diagrams import (
     DIAGRAM_TITLES,
@@ -77,6 +85,11 @@ from cloud_architect.assessment.release_artifacts import (
     submit_artifact_build,
 )
 from cloud_architect.assessment.rollout_planning import resolve_resource
+from cloud_architect.assessment.terraform_provisioning import (
+    apply_terraform_plan,
+    prepare_terraform_plan,
+    terraform_configuration,
+)
 from cloud_architect.assessment.validation import AccessRequirement
 from cloud_architect.assessment.vertex import request_json, vertex_reasoner
 from cloud_architect.services.search import read_brave_key_json, search_gcp_docs
@@ -231,7 +244,9 @@ class DeploymentSelection:
     missing_pipeline: bool = False
 
 
-def select_deployment_release(report: dict, approval_id: str, resource: dict) -> DeploymentSelection:
+def select_deployment_release(
+    report: dict, approval_id: str, resource: dict, profile: DeploymentProfile | None = None,
+) -> DeploymentSelection:
     targets = report.get("cloud_run_targets", [])
     projects = {target["project"] for target in targets if target.get("project")}
     regions = {target["region"] for target in targets if target.get("region")}
@@ -244,17 +259,20 @@ def select_deployment_release(report: dict, approval_id: str, resource: dict) ->
     with st.container():
         st.subheader("Cloud Deploy status")
         scope_key = f"deployment_scope_{approval_id}"
-        scope = st.session_state.get(scope_key, (project_hint, str(region_hint)))
-        with (
-            st.expander("Change project or Cloud Deploy region", expanded=not all(scope)),
-            st.form(f"deploy_scope_{approval_id}"),
-        ):
-            project_field, region_field = st.columns(2)
-            project = project_field.text_input("Deployment project", value=scope[0])
-            region = region_field.text_input("Cloud Deploy region", value=scope[1])
-            if st.form_submit_button("Use this deployment scope"):
-                scope = (project.strip(), region.strip())
-                st.session_state[scope_key] = scope
+        if profile:
+            scope = (profile.project, profile.region)
+        else:
+            scope = st.session_state.get(scope_key, (project_hint, str(region_hint)))
+            with (
+                st.expander("Change project or Cloud Deploy region", expanded=not all(scope)),
+                st.form(f"deploy_scope_{approval_id}"),
+            ):
+                project_field, region_field = st.columns(2)
+                project = project_field.text_input("Deployment project", value=scope[0])
+                region = region_field.text_input("Cloud Deploy region", value=scope[1])
+                if st.form_submit_button("Use this deployment scope"):
+                    scope = (project.strip(), region.strip())
+                    st.session_state[scope_key] = scope
         if not all(scope):
             st.info("Enter the deployment project and Cloud Deploy region so the app can check what already exists.")
             return DeploymentSelection(scope)
@@ -265,7 +283,7 @@ def select_deployment_release(report: dict, approval_id: str, resource: dict) ->
             st.session_state.pop(pipeline_key, None)
             st.session_state.pop(release_key, None)
         discovered = st.session_state.get(pipeline_key)
-        if not discovered or discovered[0] != scope:
+        if not discovered or discovered[0] != scope or discovered[1] == "unverified":
             try:
                 with st.spinner("Checking for existing delivery pipelines…"):
                     discovered = (scope, "found", discover_delivery_pipelines(*scope))
@@ -273,7 +291,10 @@ def select_deployment_release(report: dict, approval_id: str, resource: dict) ->
                 discovered = (scope, "disabled", exc.verification)
             except (GoogleAuthError, RuntimeError, ValueError) as exc:
                 discovered = (scope, "unverified", str(exc))
-            st.session_state[pipeline_key] = discovered
+            if discovered[1] == "unverified":
+                st.session_state.pop(pipeline_key, None)
+            else:
+                st.session_state[pipeline_key] = discovered
         _, discovery_state, discovery_result = discovered
         if discovery_state == "unverified":
             st.error(f"Could not verify whether a Cloud Deploy pipeline exists. {discovery_result}")
@@ -282,8 +303,8 @@ def select_deployment_release(report: dict, approval_id: str, resource: dict) ->
             verification = discovery_result
             st.warning(f"Cloud Deploy is disabled in {scope[0]}. Enable it if you intend to use Cloud Deploy for rollouts.")
             plan = build_api_enablement_plan(
-                verification, os.getenv("ASSESSMENT_EXECUTOR_SERVICE_ACCOUNT", "").strip(),
-                os.getenv("ASSESSMENT_EXECUTOR_PROJECT_NUMBER", "").strip(),
+                verification, (profile.api_executor or "") if profile else os.getenv("ASSESSMENT_EXECUTOR_SERVICE_ACCOUNT", "").strip(),
+                profile.project_number if profile else os.getenv("ASSESSMENT_EXECUTOR_PROJECT_NUMBER", "").strip(),
             )
             if plan is None:
                 st.caption("Your administrator must configure the API execution account and permit this project for in-app enablement.")
@@ -315,6 +336,8 @@ def select_deployment_release(report: dict, approval_id: str, resource: dict) ->
                         st.rerun()
             return DeploymentSelection(scope)
         pipelines = discovery_result
+        if profile:
+            pipelines = [name for name in pipelines if name == profile.pipeline_name]
         if not pipelines:
             st.info(
                 f"No active Cloud Deploy pipeline was found in {scope[0]} ({scope[1]}). "
@@ -336,6 +359,13 @@ def select_deployment_release(report: dict, approval_id: str, resource: dict) ->
         )
         if pipeline is None:
             st.caption("Choose the pipeline that deploys this application.")
+            return DeploymentSelection(scope)
+        if profile:
+            st.info("Prepare a release for this profile so the app can verify the configured target and runner.")
+            if st.button("Prepare a new release", key=f"new_release_{approval_id}"):
+                st.session_state[f"release_destination_{approval_id}"] = (pipeline, profile.pipeline)
+                st.session_state[f"show_release_view_{approval_id}"] = True
+                st.rerun()
             return DeploymentSelection(scope)
         discovered_releases = st.session_state.get(release_key)
         if not discovered_releases or discovered_releases[0] != pipeline:
@@ -437,8 +467,44 @@ def select_pipeline_spec(report: dict, approval_id: str) -> str | None:
     return None
 
 
+def show_terraform_workflow(plan: ProvisioningPlan, profile: DeploymentProfile, approval_id: str) -> None:
+    try:
+        config = terraform_configuration(plan, profile)
+    except ValueError as exc:
+        st.info(str(exc))
+        return
+    st.caption(f"Plan state: gs://{profile.terraform_state_bucket} · Application: {profile.application}")
+    st.download_button("Download Terraform configuration", config, "main.tf.json", mime="application/json")
+    key = f"terraform_review_{approval_id}"
+    if st.button("Generate Terraform plan", key=f"generate_{key}"):
+        st.session_state.pop(key, None)
+        try:
+            with st.spinner("Planning the reviewed Cloud Deploy pipeline and target…"):
+                st.session_state[key] = prepare_terraform_plan(plan, profile)
+        except (GoogleAuthError, RuntimeError, ValueError) as exc:
+            st.error(f"Could not generate the Terraform plan. {exc}")
+    if reviewed := st.session_state.get(key):
+        st.code(reviewed.preview, language="text")
+        with st.form(f"apply_terraform_{reviewed.plan_id}", clear_on_submit=True):
+            approved = st.checkbox("I approve applying this exact Terraform plan.")
+            submit = st.form_submit_button("Apply approved Terraform plan")
+        if submit and not approved:
+            st.warning("Approve the displayed Terraform plan before applying.")
+        elif submit:
+            st.session_state.pop(key, None)
+            try:
+                with st.spinner("Applying the saved Terraform plan…"):
+                    apply_terraform_plan(reviewed, reviewed.plan_id, plan, profile)
+            except (GoogleAuthError, RuntimeError, ValueError) as exc:
+                st.error(f"Terraform apply could not be confirmed. {exc} Generate a fresh plan before retrying.")
+            else:
+                st.session_state[f"pipeline_handoff_{approval_id}"] = (plan, True)
+                st.rerun()
+
+
 def show_provisioning_review(
     report: dict, approval_id: str, selected: dict | None, *, deployment_scope: tuple[str, str] | None = None,
+    profile: DeploymentProfile | None = None,
 ) -> None:
     platforms = {
         "cloud_deploy": "Cloud Deploy pipeline and Cloud Run target",
@@ -464,17 +530,22 @@ def show_provisioning_review(
     default_region = settings.get("region", {}).get("value") or settings.get("location", {}).get("value") or (
         next(iter(regions)) if len(regions) == 1 else ""
     )
-    if deployment_scope:
+    if profile:
+        default_project, default_region = profile.project, profile.region
+        platforms = {"cloud_deploy": platforms["cloud_deploy"]}
+        default = "cloud_deploy"
+    elif deployment_scope:
         default_project, default_region = deployment_scope
     with st.expander("Create deployment infrastructure", expanded=deployment_scope is not None):
         platform = st.selectbox(
             "Infrastructure to create", tuple(platforms), index=tuple(platforms).index(default),
             format_func=platforms.__getitem__, key=f"provision_platform_{approval_id}",
         )
-        project = st.text_input("Provisioning project ID", value=default_project, key=f"provision_project_{approval_id}").strip()
-        region = st.text_input("Provisioning region", value=str(default_region), key=f"provision_region_{approval_id}").strip()
+        project = st.text_input("Provisioning project ID", value=default_project, key=f"provision_project_{approval_id}", disabled=bool(profile)).strip()
+        region = st.text_input("Provisioning region", value=str(default_region), key=f"provision_region_{approval_id}", disabled=bool(profile)).strip()
         resource_id = st.text_input(
-            "New resource ID", placeholder="application-staging", key=f"provision_resource_{approval_id}",
+            "New resource ID", value=profile.pipeline if profile else "", placeholder="application-staging",
+            key=f"provision_resource_{approval_id}", disabled=bool(profile),
         ).strip() if platform != "app_engine" else "application"
         if platform == "app_engine":
             st.warning("App Engine application creation permanently sets the project’s App Engine region.")
@@ -518,8 +589,8 @@ def show_provisioning_review(
         if missing:
             st.warning(f"Disabled APIs in {project}: {', '.join(missing)}")
             enablement = build_api_enablement_plan(
-                verification, os.getenv("ASSESSMENT_EXECUTOR_SERVICE_ACCOUNT", "").strip(),
-                os.getenv("ASSESSMENT_EXECUTOR_PROJECT_NUMBER", "").strip(),
+                verification, (profile.api_executor or "") if profile else os.getenv("ASSESSMENT_EXECUTOR_SERVICE_ACCOUNT", "").strip(),
+                profile.project_number if profile else os.getenv("ASSESSMENT_EXECUTOR_PROJECT_NUMBER", "").strip(),
             )
             if enablement is None:
                 st.caption("An administrator must configure API execution for this project.")
@@ -548,8 +619,8 @@ def show_provisioning_review(
         if not (region and resource_id):
             st.caption("Enter the region and resource ID to review the provisioning plan.")
             return
-        executor = os.getenv("ASSESSMENT_DEPLOYER_SERVICE_ACCOUNT", "").strip()
-        allowed_number = os.getenv("ASSESSMENT_DEPLOYER_PROJECT_NUMBER", "").strip()
+        executor = profile.deployer if profile else os.getenv("ASSESSMENT_DEPLOYER_SERVICE_ACCOUNT", "").strip()
+        allowed_number = profile.project_number if profile else os.getenv("ASSESSMENT_DEPLOYER_PROJECT_NUMBER", "").strip()
         pipeline_run = None
         try:
             if platform == "vertex_pipeline":
@@ -564,6 +635,8 @@ def show_provisioning_review(
                 platform=platform, project=project, region=region, resource_id=resource_id,
                 executor=executor, project_number=apis[services[0]].get("project_number", ""),
                 pipeline_run=pipeline_run,
+                cloud_deploy_runner=profile.runner if profile else None,
+                cloud_deploy_artifact_bucket=profile.artifact_bucket if profile else None,
             )
         except ValidationError as exc:
             for error in exc.errors(include_input=False, include_context=False, include_url=False):
@@ -571,6 +644,12 @@ def show_provisioning_review(
             return
         except ValueError as exc:
             st.error(str(exc))
+            return
+        if profile and st.radio(
+            "Provisioning method", ("Google Cloud API", "Terraform"), horizontal=True,
+            key=f"provisioning_method_{approval_id}",
+        ) == "Terraform":
+            show_terraform_workflow(plan, profile, approval_id)
             return
         st.json(plan.operations())
         st.download_button(
@@ -635,16 +714,27 @@ def show_provisioning_review(
                 st.rerun()
 
 
-def show_artifact_preparation(project: str, region: str, destination: str, image_hint: str) -> tuple[str, str]:
+def show_artifact_preparation(
+    project: str, region: str, destination: str, image_hint: str, *, create_service: bool,
+    profile: DeploymentProfile | None = None,
+) -> tuple[str, str]:
     """Review and prepare build artifacts before filling the release form."""
     key = f"release_artifacts_{destination}"
     active = st.session_state.get("assessment_inputs")
-    with st.expander("Prepare image and artifact bucket"):
+    image_ready = bool(st.session_state.get(key, {}).get("digest"))
+    image_default = re.sub(r"[^a-z0-9-]+", "-", image_hint.lower()).lstrip("0123456789-")[:63].rstrip("-")
+    with st.expander("Prepare image and artifact bucket", expanded=create_service and not image_ready):
+        if create_service and not image_ready:
+            st.info("For a new service, prepare an image here or enter an existing image in the release form below.")
         st.caption("Build the committed Dockerfile in Cloud Build using a dedicated identity. The release uses the verified image digest.")
         with st.form(f"artifact_scope_{destination}"):
-            bucket = st.text_input("Artifact bucket name", value=f"{project}-staging-deploy-artifacts")
-            repository = st.text_input("Artifact Registry repository", value="staging-repo")
-            image = st.text_input("Container image name", value=image_hint)
+            bucket = st.text_input("Artifact bucket name", value=profile.artifact_bucket if profile else f"{project}-staging-deploy-artifacts", disabled=bool(profile))
+            repository = st.text_input("Artifact Registry repository", value=profile.artifact_repository if profile else "staging-repo", disabled=bool(profile))
+            image = st.text_input(
+                "Container image name", value=profile.image_name if profile else image_default or "application", disabled=bool(profile),
+                key=f"artifact_image_{destination}_{image_default}",
+                help="Start with a lowercase letter. Use lowercase letters, digits, and hyphens.",
+            )
             review = st.form_submit_button("Review artifact preparation", disabled=not active or not active[0])
         if review:
             try:
@@ -656,13 +746,19 @@ def show_artifact_preparation(project: str, region: str, destination: str, image
                 existing = st.session_state.get(key)
                 if not existing or existing["plan"] != plan:
                     st.session_state[key] = {"plan": plan, "source": source}
+            except ValidationError as exc:
+                for issue in exc.errors(include_input=False, include_context=False, include_url=False):
+                    if issue["loc"] == ("image",):
+                        st.error("Enter an image name of up to 63 characters using lowercase letters, digits, and hyphens. Start with a letter.")
+                    else:
+                        st.error(f"{'.'.join(map(str, issue['loc']))}: {issue['msg']}")
             except (RuntimeError, ValueError) as exc:
                 st.error(str(exc))
         if state := st.session_state.get(key):
             plan = state["plan"]
-            executor = os.getenv("ASSESSMENT_DEPLOYER_SERVICE_ACCOUNT", "").strip()
-            project_number = os.getenv("ASSESSMENT_DEPLOYER_PROJECT_NUMBER", "").strip()
-            build_account = os.getenv("ASSESSMENT_CLOUD_BUILD_SERVICE_ACCOUNT", "").strip()
+            executor = profile.deployer if profile else os.getenv("ASSESSMENT_DEPLOYER_SERVICE_ACCOUNT", "").strip()
+            project_number = profile.project_number if profile else os.getenv("ASSESSMENT_DEPLOYER_PROJECT_NUMBER", "").strip()
+            build_account = profile.builder if profile else os.getenv("ASSESSMENT_CLOUD_BUILD_SERVICE_ACCOUNT", "").strip()
             st.text(f"Source SHA-256 {plan.source_hash}\nBucket gs://{plan.bucket}\nImage {plan.tag}")
             if not all((executor, project_number, build_account)):
                 st.info("An administrator must configure the deployer, allowed project number, and Cloud Build service account.")
@@ -696,7 +792,9 @@ def show_artifact_preparation(project: str, region: str, destination: str, image
     return "", ""
 
 
-def prepare_next_release(report: dict, approval_id: str, pipeline: str, target_id: str) -> tuple[str, str, str] | None:
+def prepare_next_release(
+    report: dict, approval_id: str, pipeline: str, target_id: str, profile: DeploymentProfile | None = None,
+) -> tuple[str, str, str] | None:
     project, region = pipeline.split("/")[1:4:2]
     destination = sha256(f"{approval_id}/{pipeline}/{target_id}".encode()).hexdigest()
     st.success(f"1. Pipeline and target ready · {pipeline.rsplit('/', 1)[-1]} → {target_id}")
@@ -711,7 +809,7 @@ def prepare_next_release(report: dict, approval_id: str, pipeline: str, target_i
         "Cloud Run service", ("Create a new service", "Update an existing service"),
         index=0 if report.get("greenfield") else 1, key=f"release_mode_{destination}",
     ) == "Create a new service"
-    runtime_account = os.getenv("ASSESSMENT_CLOUD_RUN_RUNTIME_SERVICE_ACCOUNT", "").strip()
+    runtime_account = profile.runtime if profile else os.getenv("ASSESSMENT_CLOUD_RUN_RUNTIME_SERVICE_ACCOUNT", "").strip()
     if create_service:
         st.caption("A new service starts with internal ingress and the administrator-configured runtime account.")
         if not runtime_account:
@@ -722,27 +820,44 @@ def prepare_next_release(report: dict, approval_id: str, pipeline: str, target_i
         item["service"] for item in report.get("cloud_run_targets", [])
         if item.get("service") and item.get("project") == project and item.get("region") == region
     })
-    buckets = {
-        item["name"] for item in report.get("access_verification", {}).get("dependencies", [])
-        if item.get("kind") == "bucket" and item.get("status") == "Resource found"
-    }
+    bucket_list_key = f"release_buckets_{destination}"
+    if st.button("Refresh project buckets", key=f"refresh_buckets_{destination}"):
+        st.session_state.pop(bucket_list_key, None)
+    if bucket_list_key not in st.session_state:
+        try:
+            st.session_state[bucket_list_key] = (list_release_buckets(project), None)
+        except (GoogleAuthError, RuntimeError, ValueError) as exc:
+            st.session_state[bucket_list_key] = ([], str(exc))
+    buckets, bucket_error = st.session_state[bucket_list_key]
+    if bucket_error:
+        st.caption(f"Could not list buckets in {project}. {bucket_error} You can enter a bucket name.")
     target = report.get("recommended_deployment_target") or {}
     prepared_image, prepared_bucket = show_artifact_preparation(
         project, region, destination, target.get("resource_id", "application"),
+        create_service=create_service, profile=profile,
     )
+    bucket_options = [profile.artifact_bucket] if profile else list(dict.fromkeys(filter(None, [prepared_bucket, *buckets])))
+    staging_bucket = f"{project}-staging-deploy-artifacts"
+    preferred_bucket = profile.artifact_bucket if profile else prepared_bucket or (staging_bucket if staging_bucket in bucket_options else "")
+    bucket_index = bucket_options.index(preferred_bucket) if preferred_bucket else None
     with st.form(f"prepare_first_release_{destination}_{prepared_image}"):
         service_name = st.text_input("Which Cloud Run service should receive this release?",
-                                     value=services[0] if not create_service and len(services) == 1 else "")
+                                     value=profile.cloud_run_service if profile else (services[0] if not create_service and len(services) == 1 else ""),
+                                     disabled=bool(profile))
         image = st.text_input(
-            "Immutable container image digest", value=prepared_image,
-            placeholder="REGION-docker.pkg.dev/PROJECT/REPO/IMAGE@sha256:…",
+            "Container image tag or digest", value=prepared_image,
+            placeholder="REGION-docker.pkg.dev/PROJECT/REPO/IMAGE:TAG",
             help=(
-                "Enter the built image digest for the new service."
+                "Use Check image build to fill this in, or enter a pushed Artifact Registry tag or immutable digest."
                 if create_service else "Leave blank to reuse the image from the service’s latest ready revision."
             ),
         )
-        bucket = st.text_input("Which project bucket should store the release bundle?",
-                               value=prepared_bucket or (next(iter(buckets)) if len(buckets) == 1 else ""))
+        bucket = st.selectbox(
+            "Which project bucket should store the release bundle?",
+            bucket_options, index=bucket_index, accept_new_options=not profile, disabled=bool(profile),
+            key=f"release_bucket_{destination}_{prepared_bucket}",
+            placeholder="Select a bucket or type its name",
+        )
         release_id = st.text_input("Release ID", value=f"release-{approval_id[:12]}")
         prepare = st.form_submit_button("Review generated release")
     key = f"prepared_cloud_run_release_{destination}"
@@ -753,7 +868,8 @@ def prepare_next_release(report: dict, approval_id: str, pipeline: str, target_i
         try:
             inputs = ReleaseInputs(
                 pipeline=pipeline, target=target_id, service=service_name.strip(),
-                release_id=release_id.strip(), image=image.strip() or None, bucket=bucket.strip(),
+                release_id=release_id.strip(), image=resolve_release_image(image.strip(), project),
+                bucket=(bucket or "").strip().removeprefix("gs://").rstrip("/"),
                 create_service=create_service, runtime_account=runtime_account if create_service else None,
             )
             with st.spinner("Reading Cloud Run configuration and generating the release…"):
@@ -768,10 +884,12 @@ def prepare_next_release(report: dict, approval_id: str, pipeline: str, target_i
                 checks = verify_workload_apis(project, requirements)
                 st.session_state[prerequisite_key] = checks
                 if all(checks.get(service, {}).get("state") == "ENABLED" for service in PROVISIONING_APIS["cloud_deploy"]):
-                    st.session_state[key] = prepare_cloud_run_release(inputs)
+                    st.session_state[key] = prepare_cloud_run_release(inputs, **({"profile": profile} if profile else {}))
         except ValidationError as exc:
             for issue in exc.errors(include_input=False, include_context=False, include_url=False):
-                st.error(f"{'.'.join(map(str, issue['loc']))}: {issue['msg']}")
+                field = ".".join(map(str, issue["loc"]))
+                message = issue["msg"].removeprefix("Value error, ")
+                st.error(f"{field}: {message}" if field else message)
         except (GoogleAuthError, RuntimeError, ValueError) as exc:
             st.error(f"Could not prepare the release: {exc}")
     checks = st.session_state.get(prerequisite_key)
@@ -786,8 +904,8 @@ def prepare_next_release(report: dict, approval_id: str, pipeline: str, target_i
                 st.text(f"{service} · {checks.get(service, {}).get('detail', 'Could not verify API state.')}")
             api_plan = build_api_enablement_plan(
                 {"project": project, "apis": checks},
-                os.getenv("ASSESSMENT_EXECUTOR_SERVICE_ACCOUNT", "").strip(),
-                os.getenv("ASSESSMENT_EXECUTOR_PROJECT_NUMBER", "").strip(),
+                (profile.api_executor or "") if profile else os.getenv("ASSESSMENT_EXECUTOR_SERVICE_ACCOUNT", "").strip(),
+                profile.project_number if profile else os.getenv("ASSESSMENT_EXECUTOR_PROJECT_NUMBER", "").strip(),
             )
             if api_plan:
                 with st.form(f"enable_release_prerequisites_{api_plan.id}", clear_on_submit=True):
@@ -822,8 +940,8 @@ def prepare_next_release(report: dict, approval_id: str, pipeline: str, target_i
     receipt_key = f"release_receipt_{release.id}"
     receipt = st.session_state.get(receipt_key)
     if receipt is None:
-        executor = os.getenv("ASSESSMENT_DEPLOYER_SERVICE_ACCOUNT", "").strip()
-        permitted_project = os.getenv("ASSESSMENT_DEPLOYER_PROJECT_NUMBER", "").strip()
+        executor = profile.deployer if profile else os.getenv("ASSESSMENT_DEPLOYER_SERVICE_ACCOUNT", "").strip()
+        permitted_project = profile.project_number if profile else os.getenv("ASSESSMENT_DEPLOYER_PROJECT_NUMBER", "").strip()
         if not (executor and permitted_project):
             st.caption("Release creation requires the administrator-configured deployment identity and permitted project.")
             return None
@@ -835,7 +953,9 @@ def prepare_next_release(report: dict, approval_id: str, pipeline: str, target_i
         elif create:
             try:
                 with st.spinner("Uploading the bundle and requesting Cloud Deploy rendering…"):
-                    receipt = submit_cloud_run_release(release, release.id, executor, permitted_project)
+                    receipt = submit_cloud_run_release(
+                        release, release.id, executor, permitted_project, **({"profile": profile} if profile else {}),
+                    )
                     st.session_state[receipt_key] = receipt
             except (GoogleAuthError, RuntimeError, ValueError) as exc:
                 st.error(f"Could not confirm release creation: {exc}")
@@ -887,6 +1007,22 @@ def show_deployment_review(approved: str) -> None:
     if not selected or selected["resource_type"].lower() != "cloud_run.service":
         show_provisioning_review(report, approval_id, selected)
         return
+    try:
+        profiles = load_deployment_profiles(Path(__file__).resolve().parent)
+    except (OSError, ValueError) as exc:
+        st.error(f"Could not load deployment profiles. {exc}")
+        return
+    profile = None
+    if profiles:
+        profile = st.selectbox(
+            "Deployment project and application", profiles, format_func=lambda item: item.label,
+            index=0 if len(profiles) == 1 else None, key=f"deployment_profile_{approval_id}",
+        )
+        if profile is None:
+            st.info("Select the project and application before preparing a deployment.")
+            return
+        approval_id = sha256(f"{approval_id}/{profile.id}".encode()).hexdigest()
+        st.caption(f"Configured service: {profile.cloud_run_service} · Pipeline and target: {profile.pipeline}")
     if target["unresolved_requirements"]:
         st.warning(f"Unresolved deployment requirements for {selected['id']}")
         for number, requirement in enumerate(target["unresolved_requirements"], start=1):
@@ -902,10 +1038,10 @@ def show_deployment_review(approved: str) -> None:
             horizontal=True, key=f"deployment_view_{approval_id}",
         )
         if view == "Cloud Deploy status and infrastructure":
-            selection = select_deployment_release(report, approval_id, selected)
+            selection = select_deployment_release(report, approval_id, selected, profile)
             show_provisioning_review(
                 report, approval_id, selected,
-                deployment_scope=selection.scope if selection.missing_pipeline else None,
+                deployment_scope=selection.scope if selection.missing_pipeline else None, profile=profile,
             )
             return
     if not destination and handoff:
@@ -935,143 +1071,129 @@ def show_deployment_review(approved: str) -> None:
         destination = (pipeline, plan.resource_id)
     revision_hint = ""
     if destination:
-        release_ready = prepare_next_release(report, approval_id, *destination)
+        release_ready = prepare_next_release(report, approval_id, *destination, profile)
         if not release_ready:
             return
         release_hint, target_hint, revision_hint = release_ready
         st.subheader("3. Review and submit the rollout")
     else:
-        selection = select_deployment_release(report, approval_id, selected)
-        if selection.missing_pipeline:
-            st.caption("Release and rollout becomes available after Cloud Deploy confirms an active pipeline and its target.")
-            show_provisioning_review(report, approval_id, selected, deployment_scope=selection.scope)
+        selection = select_deployment_release(report, approval_id, selected, profile)
+        if selection.missing_pipeline or profile:
+            if selection.missing_pipeline:
+                st.caption("Release and rollout becomes available after Cloud Deploy confirms an active pipeline and its target.")
+            show_provisioning_review(report, approval_id, selected, deployment_scope=selection.scope, profile=profile)
             return
         if not (selection.release and selection.target):
             return
         release_hint, target_hint = selection.release, selection.target
         st.subheader("Review rollout")
     selection_id = sha256(f"{release_hint}\n{target_hint}".encode()).hexdigest()[:12]
-    review_key = f"deployment_review_{approval_id}_{selection_id}"
-    with st.expander("Rollout details", expanded=True):
-        st.caption("The app carries the selected release and target into this review. Submission requires approval.")
-        with st.form(f"prepare_deployment_{approval_id}_{selection_id}"):
-            release = st.text_input(
-                "Cloud Deploy release resource name",
-                value=release_hint,
-                disabled=True,
-                placeholder="projects/my-project/locations/us-central1/deliveryPipelines/my-pipeline/releases/v1",
-                help="Copy the full resource name from the release in your Cloud Deploy pipeline.",
-            )
-            target_id = st.text_input(
-                "Cloud Deploy target ID", value=target_hint, placeholder="staging",
-                disabled=True,
-                help="Enter the target ID from the delivery pipeline.",
-            )
-            rollout_id = st.text_input("New rollout ID", value=f"rollout-{approval_id[:12]}")
-            revision = st.text_input(
-                "Expected Cloud Run revision resource name",
-                value=revision_hint,
-                disabled=bool(destination),
-                placeholder="projects/my-project/locations/us-central1/services/my-service/revisions/my-service-00001",
-                help="Enter the full revision resource name for post-rollout verification.",
-            )
-            prepare = st.form_submit_button("Review deployment plan")
-        if prepare:
-            st.session_state.pop(review_key, None)
-            errors = []
+    if not destination:
+        revision_key = f"rendered_revision_{approval_id}_{selection_id}"
+        if revision_key not in st.session_state:
             try:
-                resource, _ = resolve_resource(revision.strip())
-                if resource.resource_type != "cloud_run_revision":
-                    raise ValueError("Enter a Cloud Run revision.")
-            except ValueError:
-                errors.append(
-                    "Expected revision: use projects/PROJECT/locations/REGION/services/SERVICE/revisions/REVISION."
-                )
-            try:
-                plan = ApprovedDeployment(
-                    release=release.strip(), target_id=target_id.strip(), rollout_id=rollout_id.strip(),
-                    expected_revision=revision.strip(), request_id=uuid4(),
-                )
-            except ValidationError as exc:
-                field_errors = {
-                    "release": "Release: use projects/PROJECT/locations/REGION/deliveryPipelines/PIPELINE/releases/RELEASE.",
-                    "target_id": "Target ID: enter the pipeline target ID, such as staging.",
-                    "rollout_id": "Rollout ID: enter a new ID using lowercase letters, digits, and hyphens.",
-                }
-                errors.extend(field_errors.get(error["loc"][0], "Check the deployment plan fields.") for error in exc.errors())
-            if errors:
-                for error in errors:
-                    st.error(error)
-            else:
-                st.session_state[review_key] = plan
-        if plan := st.session_state.get(review_key):
-            st.text(f"Release: {plan.release}\nTarget: {plan.target_id}\nRollout: {plan.rollout_id}")
-            st.text(f"Expected revision: {plan.expected_revision}")
-            st.download_button(
-                "Download deployment plan", plan.model_dump_json(indent=2),
-                file_name="cloudarchitect-deployment-plan.json", mime="application/json",
-            )
-            executor = os.getenv("ASSESSMENT_DEPLOYER_SERVICE_ACCOUNT", "").strip()
-            allowed_project = os.getenv("ASSESSMENT_DEPLOYER_PROJECT_NUMBER", "").strip()
-            if not (executor and allowed_project):
-                st.caption("In-app submission requires an administrator-configured deployment account and permitted project.")
+                st.session_state[revision_key] = read_rendered_cloud_run_revision(release_hint, target_hint)
+            except (GoogleAuthError, RuntimeError, ValueError) as exc:
+                st.error(f"Could not read the rendered revision. {exc}")
                 return
-            receipt_key = f"deployment_receipt_{plan.review_id}"
-            if receipt_key not in st.session_state:
-                st.text(f"Execution account: {executor}\nPermitted project number: {allowed_project}")
-                with st.form(f"confirm_deployment_{plan.review_id}", clear_on_submit=True):
-                    confirmation = st.checkbox("I approve submitting this exact rollout to the displayed target.")
-                    submit = st.form_submit_button("Approve and submit rollout", type="primary")
-                if submit and not confirmation:
-                    st.warning("Confirm the deployment plan before submitting.")
-                elif submit:
-                    try:
-                        with st.spinner("Submitting the approved rollout…"):
-                            st.session_state[receipt_key] = submit_reviewed_rollout(
-                                plan, plan.review_id, executor, allowed_project,
-                            )
-                    except (GoogleAuthError, ValueError, RuntimeError) as exc:
-                        st.error(f"Rollout submission could not be confirmed: {exc} Check Cloud Deploy before retrying.")
-            if receipt := st.session_state.get(receipt_key):
-                st.success("Rollout submitted to Cloud Deploy.")
-                st.text(receipt.name)
-                status_key = f"rollout_status_{plan.review_id}"
-                if st.button("Check rollout and revision", key=f"check_rollout_{plan.review_id}"):
-                    st.session_state.pop(status_key, None)
-                    try:
-                        with st.spinner("Reading rollout and Cloud Run revision status…"):
-                            st.session_state[status_key] = read_rollout_status(receipt)
-                    except (GoogleAuthError, RuntimeError, ValueError) as exc:
-                        st.error(f"Could not verify the rollout: {exc}")
-                if status := st.session_state.get(status_key):
-                    st.text(f"Rollout state: {status['state']}")
-                    if status.get("verified"):
-                        st.success("Cloud Deploy succeeded and the expected Cloud Run revision is ready.")
-                    elif status["state"] == "SUCCEEDED":
-                        st.warning("Cloud Deploy succeeded. The expected Cloud Run revision is still unverified.")
-                    if status.get("failure_reason") and status["state"] in {"FAILED", "HALTED"}:
-                        st.warning(f"Cloud Deploy failure: {status['failure_reason']}")
-                    if status["state"] == "PENDING_APPROVAL":
-                        approver = os.getenv("ASSESSMENT_DEPLOY_APPROVER_SERVICE_ACCOUNT", "").strip()
-                        if not approver or approver == executor:
-                            st.caption("Cloud Deploy requires a separate, configured approver for this target.")
-                        else:
-                            with st.form(f"approve_cloud_deploy_{plan.review_id}", clear_on_submit=True):
-                                st.text(f"Approver: {approver}\nTarget: {receipt.target_id}")
-                                confirm = st.checkbox("I approve this exact rollout in Cloud Deploy.")
-                                approve = st.form_submit_button("Approve rollout in Cloud Deploy")
-                            if approve and not confirm:
-                                st.warning("Confirm approval of the displayed rollout.")
-                            elif approve:
-                                try:
-                                    approve_cloud_deploy_rollout(receipt, receipt.name, approver, allowed_project)
-                                    status["state"] = "Approval submitted"
-                                except (GoogleAuthError, ValueError, RuntimeError) as exc:
-                                    st.error(f"Could not approve the rollout: {exc}")
-                st.download_button(
-                    "Download rollout record", receipt.model_dump_json(indent=2),
-                    file_name="cloudarchitect-rollout.json", mime="application/json",
-                )
+        revision_hint = st.session_state[revision_key]
+        if not revision_hint:
+            st.button(
+                "Recheck rendered revision", key=f"recheck_{revision_key}",
+                on_click=st.session_state.pop, args=(revision_key, None),
+            )
+    if not revision_hint:
+        st.info("Cloud Deploy has not returned a rendered Cloud Run revision for this release and target. Recheck or select another release.")
+        return
+    try:
+        resource, _ = resolve_resource(revision_hint)
+        if resource.resource_type != "cloud_run_revision":
+            raise ValueError("The release did not provide a Cloud Run revision.")
+        plan = ApprovedDeployment(
+            release=release_hint, target_id=target_hint, rollout_id=f"rollout-{selection_id}",
+            expected_revision=revision_hint, request_id=uuid5(NAMESPACE_URL, f"{release_hint}/{target_hint}/{revision_hint}"),
+        )
+    except ValueError as exc:
+        st.error(f"Could not prepare the rollout from the release. {exc}")
+        return
+    with st.expander("Rollout details", expanded=True):
+        st.caption("Review the release details below and approve submission.")
+        st.text(f"Release: {plan.release}\nTarget: {plan.target_id}\nRollout: {plan.rollout_id}")
+        st.text(f"Expected revision: {plan.expected_revision}")
+        st.download_button(
+            "Download deployment plan", plan.model_dump_json(indent=2),
+            file_name="cloudarchitect-deployment-plan.json", mime="application/json",
+        )
+        executor = profile.deployer if profile else os.getenv("ASSESSMENT_DEPLOYER_SERVICE_ACCOUNT", "").strip()
+        allowed_project = profile.project_number if profile else os.getenv("ASSESSMENT_DEPLOYER_PROJECT_NUMBER", "").strip()
+        if not (executor and allowed_project):
+            st.caption("In-app submission requires an administrator-configured deployment account and permitted project.")
+            return
+        receipt_key = f"deployment_receipt_{plan.review_id}"
+        if receipt_key not in st.session_state:
+            st.text(f"Execution account: {executor}\nPermitted project number: {allowed_project}")
+            with st.form(f"confirm_deployment_{plan.review_id}", clear_on_submit=True):
+                confirmation = st.checkbox("I approve submitting this exact rollout to the displayed target.")
+                submit = st.form_submit_button("Approve and submit rollout", type="primary")
+            if submit and not confirmation:
+                st.warning("Confirm the deployment plan before submitting.")
+            elif submit:
+                try:
+                    with st.spinner("Submitting the approved rollout…"):
+                        st.session_state[receipt_key] = submit_reviewed_rollout(
+                            plan, plan.review_id, executor, allowed_project,
+                        )
+                except (GoogleAuthError, ValueError, RuntimeError) as exc:
+                    st.error(f"Rollout submission could not be confirmed: {exc} Check Cloud Deploy before retrying.")
+        if receipt := st.session_state.get(receipt_key):
+            st.success("Rollout submitted to Cloud Deploy.")
+            st.text(receipt.name)
+            status_key = f"rollout_status_{plan.review_id}"
+            if st.button("Check rollout and revision", key=f"check_rollout_{plan.review_id}"):
+                st.session_state.pop(status_key, None)
+                try:
+                    with st.spinner("Reading rollout and Cloud Run revision status…"):
+                        st.session_state[status_key] = read_rollout_status(receipt)
+                except (GoogleAuthError, RuntimeError, ValueError) as exc:
+                    st.error(f"Could not verify the rollout: {exc}")
+            if status := st.session_state.get(status_key):
+                st.text(f"Rollout state: {status['state']}")
+                if status.get("verified"):
+                    st.success("Cloud Deploy succeeded and the expected Cloud Run revision is ready.")
+                elif status["state"] == "SUCCEEDED":
+                    st.warning("Cloud Deploy succeeded. The expected Cloud Run revision is still unverified.")
+                if status.get("failure_reason") and status["state"] in {"FAILED", "HALTED"}:
+                    st.warning(f"Cloud Deploy failure: {status['failure_reason']}")
+                if status["state"] == "PENDING_APPROVAL":
+                    st.info(
+                        "Cloud Deploy accepted the rollout. This target requires a separate approval before deployment starts."
+                    )
+                    approver = (profile.approver or "") if profile else os.getenv("ASSESSMENT_DEPLOY_APPROVER_SERVICE_ACCOUNT", "").strip()
+                    if not approver or approver == executor:
+                        project, region, pipeline, release, rollout = receipt.name.split("/")[1::2]
+                        st.link_button(
+                            "Open rollout in Cloud Deploy",
+                            f"https://console.cloud.google.com/deploy/delivery-pipelines/{region}/{pipeline}"
+                            f"/releases/{release}/rollouts/{rollout}?project={project}",
+                        )
+                        st.caption("An authorized Google Cloud user can review the rollout in the console.")
+                    else:
+                        with st.form(f"approve_cloud_deploy_{plan.review_id}", clear_on_submit=True):
+                            st.text(f"Approver: {approver}\nTarget: {receipt.target_id}")
+                            confirm = st.checkbox("I approve this exact rollout in Cloud Deploy.")
+                            approve = st.form_submit_button("Approve rollout in Cloud Deploy")
+                        if approve and not confirm:
+                            st.warning("Confirm approval of the displayed rollout.")
+                        elif approve:
+                            try:
+                                approve_cloud_deploy_rollout(receipt, receipt.name, approver, allowed_project)
+                                status["state"] = "Approval submitted"
+                            except (GoogleAuthError, ValueError, RuntimeError) as exc:
+                                st.error(f"Could not approve the rollout: {exc}")
+            st.download_button(
+                "Download rollout record", receipt.model_dump_json(indent=2),
+                file_name="cloudarchitect-rollout.json", mime="application/json",
+            )
 
 
 def show_report(report: dict) -> None:
@@ -1467,6 +1589,9 @@ def preview_workspace(folder: str | None = None) -> None:
 
 def main() -> None:
     st.set_page_config(page_title="CloudArchitect AI", layout="wide")
+    if (Path(__file__).resolve().parent / ".streamlit" / "secrets.toml").is_file():
+        # Accessing Streamlit secrets loads root-level server settings into the environment.
+        st.secrets.get("ASSESSMENT_DEPLOYER_SERVICE_ACCOUNT")
     st.title("CloudArchitect AI")
     st.caption("Assess an existing application or propose an initial GCP architecture.")
     inputs, content = st.columns([1, 2])
@@ -1743,29 +1868,31 @@ def main() -> None:
             if report:
                 version = st.session_state["proposal_version"]
                 st.header("Architecture proposal")
-                status = st.empty()
-                deployment_panel = st.container()
-                show_report(report)
                 approved = st.session_state.get("approved_assessment")
-                st.caption("Approval records your review of this version. Deployment requires separate approval.")
-                actions = st.columns(2)
-                if not approved and actions[0].button(
-                    "Approve this architecture", key=f"approve-{version}", type="primary",
-                ):
-                    st.session_state["approved_assessment"] = json.dumps(report)
-                    approved = st.session_state["approved_assessment"]
                 if approved:
-                    status.success(f"Version {version} · Approved")
-                else:
-                    status.info(f"Version {version} · Ready for review")
-                actions[1].download_button(
-                    "Download approved architecture" if approved else "Download proposal",
-                    approved or json.dumps(report, indent=2),
-                    file_name=f"cloudarchitect-proposal-v{version}.json", mime="application/json",
-                )
-                if approved:
+                    st.success(f"Version {version} · Approved")
+                    proposal_panel, deployment_panel = st.tabs(
+                        ("Proposal", "Deployment"), default="Deployment",
+                    )
                     with deployment_panel:
                         show_deployment_review(approved)
+                else:
+                    st.info(f"Version {version} · Ready for review")
+                    proposal_panel = st.container()
+                with proposal_panel:
+                    show_report(report)
+                    st.caption("Architecture approval opens deployment review. Cloud changes require separate approval.")
+                    actions = st.columns(2)
+                    if not approved and actions[0].button(
+                        "Approve this architecture", key=f"approve-{version}", type="primary",
+                    ):
+                        st.session_state["approved_assessment"] = json.dumps(report)
+                        st.rerun()
+                    actions[1].download_button(
+                        "Download approved architecture" if approved else "Download proposal",
+                        approved or json.dumps(report, indent=2),
+                        file_name=f"cloudarchitect-proposal-v{version}.json", mime="application/json",
+                    )
             else:
                 st.subheader("Architecture proposal")
                 st.caption("Run an assessment to see the proposal and supporting evidence.")

@@ -83,9 +83,10 @@ def submit_rollout(
 
 
 class DeploymentRequestError(RuntimeError):
-    def __init__(self, status: int | None) -> None:
+    def __init__(self, status: int | None, detail: str = "") -> None:
         self.status = status
-        super().__init__(f"Google Cloud returned HTTP {status}." if status else "The Google Cloud request failed.")
+        message = f"Google Cloud returned HTTP {status}." if status else "The Google Cloud request failed."
+        super().__init__(f"{message} {detail}" if detail else message)
 
 
 @contextmanager
@@ -109,8 +110,14 @@ def deployment_request(executor: str, allowed_project_number: str) -> Iterator[C
                 response.raise_for_status()
                 return response.content if return_bytes else (response.json() if response.content else {})
             except (GoogleAuthError, RequestException, ValueError) as exc:
-                status = getattr(getattr(exc, "response", None), "status_code", None)
-                raise DeploymentRequestError(status) from exc
+                failed_response = getattr(exc, "response", None)
+                detail = ""
+                if failed_response is not None:
+                    try:
+                        detail = " ".join(failed_response.json()["error"]["message"].split())[:400]
+                    except (AttributeError, KeyError, TypeError, ValueError):
+                        pass
+                raise DeploymentRequestError(getattr(failed_response, "status_code", None), detail) from exc
 
         yield request
 

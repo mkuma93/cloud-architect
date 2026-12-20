@@ -4,8 +4,11 @@ import re
 from collections.abc import Callable
 from urllib.parse import urlencode
 
+from pydantic import TypeAdapter
+
 from .access_checks import check_api_requirements, cloud_reader
-from .deployment_agent import CLOUD_DEPLOY_API, PART
+from .deployment_agent import CLOUD_DEPLOY_API, PART, ReleaseName
+from .rollout_planning import resolve_resource
 from .validation import AccessRequirement
 
 PIPELINE = rf"projects/{PART}/locations/{PART}/deliveryPipelines/{PART}"
@@ -56,9 +59,17 @@ def discover_delivery_pipelines(project: str, region: str) -> list[str]:
             if api.get("state") == "DISABLED":
                 raise CloudDeployDisabled(project, api) from exc
             if api.get("state") == "ENABLED":
+                response = getattr(exc.__cause__, "response", None)
+                detail = ""
+                if response is not None:
+                    try:
+                        detail = " ".join(response.json()["error"]["message"].split())[:400]
+                    except (AttributeError, KeyError, TypeError, ValueError):
+                        pass
                 raise RuntimeError(
-                    f"The Cloud Deploy API is enabled in {project}, but listing pipelines returned HTTP 403. "
-                    "Ask the project owner to check clouddeploy.deliveryPipelines.list for the assessment identity."
+                    f"Cloud Deploy is enabled in {project}. Listing pipelines in {region} returned HTTP 403. "
+                    + (f"Google Cloud reported: {detail}" if detail else
+                       "Check clouddeploy.deliveryPipelines.list for the assessment identity.")
                 ) from exc
             raise RuntimeError(
                 f"Listing pipelines returned HTTP 403, and the API state could not be verified in {project}. "
@@ -95,3 +106,18 @@ def discover_ready_releases(pipeline: str) -> dict[str, list[str]]:
         if targets:
             releases[name] = sorted(targets)
     return releases
+
+
+def read_rendered_cloud_run_revision(release: str, target: str) -> str:
+    release = TypeAdapter(ReleaseName).validate_python(release)
+    if not re.fullmatch(PART, target):
+        raise ValueError("Select a valid Cloud Deploy target.")
+    with cloud_reader(READ_ONLY) as get:
+        record = get(f"{CLOUD_DEPLOY_API}/{release}")
+    render = record.get("targetRenders", {}).get(target, {})
+    if record.get("abandoned") or record.get("renderState") != "SUCCEEDED" or render.get("renderingState") != "SUCCEEDED":
+        raise ValueError("This release is not ready for the selected target.")
+    revision = render.get("metadata", {}).get("cloudRun", {}).get("revision", "")
+    if revision and resolve_resource(revision)[0].resource_type != "cloud_run_revision":
+        raise ValueError("Cloud Deploy returned an unexpected Cloud Run revision reference.")
+    return revision
