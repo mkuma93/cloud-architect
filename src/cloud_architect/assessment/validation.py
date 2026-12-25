@@ -59,6 +59,7 @@ class AssessmentInputRequest(BaseModel):
     question: Text
     why_it_matters: Text
     blocks_assessment: bool = False
+    request_type: Literal["clarification", "risk_permission"] = "clarification"
     answer_examples: list[Text] = Field(default_factory=list, max_length=3)
 
 

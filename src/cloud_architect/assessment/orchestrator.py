@@ -514,6 +514,12 @@ def build_assessment_agent(
             "Ask for non-secret evidence or an explicit choice and keep the recommendation conditional.\n"
             "Set input_request.blocks_assessment to true when the operator explicitly asks you to pause "
             "for this answer or the missing answer prevents a safe recommendation.\n"
+            "Accept explicit resource ownership and scope decisions from the operator. Once scope is clear, "
+            "continue the design and use design_review when the remaining checks belong to execution, "
+            "such as producing or approving Terraform's plan. Do not ask for ownership again. "
+            "If a concrete material risk requires a decision before continuing, return an input_request "
+            "with request_type risk_permission. Name the risk and proposed next step and ask whether "
+            "to proceed with planning. Keep cloud execution subject to its separate approval.\n"
             + f"Required settings by resource type: {json.dumps(SERVICE_SETTINGS)}\n"
             f"Positive integer settings and units: {json.dumps(NUMERIC_SETTINGS)}\n\n"
             + json.dumps(context)
@@ -555,7 +561,9 @@ def build_assessment_agent(
         result["planner_follow_up"] = state["planner_follow_up"]
         result["architecture_model_version"] = 1
         result["greenfield"] = state["workspace"].greenfield
-        if report.input_request and report.input_request.blocks_assessment:
+        if report.input_request and (
+            report.input_request.blocks_assessment or report.input_request.request_type == "risk_permission"
+        ):
             result["status"] = "awaiting_input"
             result["original_question"] = state["question"]
             result["access_verification"] = state.get("prior_verification", {})

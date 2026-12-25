@@ -43,6 +43,7 @@ def test_planner_asks_and_follows_up_in_chat(tmp_path, monkeypatch, isolated_str
                         if len(prompts) == 2 else "Which Australian region should we use?"
                     ),
                     "why_it_matters": "These answers affect the deployment baseline.",
+                    "request_type": "clarification" if len(prompts) == 2 else "risk_permission",
                 },
             })
         yield reason
@@ -62,6 +63,7 @@ def test_planner_asks_and_follows_up_in_chat(tmp_path, monkeypatch, isolated_str
     assert app.session_state["paused_assessment"]["baseline_review"] == before_reply
     assert "Australia, 20 requests per second." in prompts[-1]
     assert "Which Australian region" in app.chat_message[-1].text[0].value
+    assert any(item.value == "Assessment paused for your decision" for item in app.header)
     assert all(button.label != "Resume assessment" for button in app.button)
 
 

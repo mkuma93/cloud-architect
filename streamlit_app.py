@@ -1948,8 +1948,11 @@ def main() -> None:
                         )
                 current_report = st.session_state.get("assessment_report") or {}
                 awaiting_input = current_report.get("status") == "awaiting_input"
+                request = current_report.get("input_request") or {}
                 placeholder = (
-                    "Reply to the Planner or tell it what you don’t know"
+                    "Reply with your decision about the proposed next step"
+                    if awaiting_input and request.get("request_type") == "risk_permission"
+                    else "Reply to the Planner or tell it what you don’t know"
                     if awaiting_input else "Ask a question, add details, or request a change"
                 )
                 question_text = st.chat_input(placeholder, key="architecture_chat")
@@ -2009,7 +2012,10 @@ def main() -> None:
         with results_panel:
             report = st.session_state.get("assessment_report")
             if report and report.get("status") == "awaiting_input":
-                st.header("Assessment needs input")
+                if report["input_request"].get("request_type") == "risk_permission":
+                    st.header("Assessment paused for your decision")
+                else:
+                    st.header("Assessment needs input")
                 st.info("Reply in Architecture conversation to continue the assessment.")
             elif report:
                 version = st.session_state["proposal_version"]
