@@ -20,6 +20,7 @@ from .deployment_agent import (
     deployment_request,
     require_deployment_project,
 )
+from .progressive_delivery import AUTOMATION_ID, ProgressiveDelivery
 
 ResourceID = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9-]{0,61}[a-z0-9]$")]
 Project = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9-]{0,62}$")]
@@ -120,6 +121,7 @@ class ProvisioningPlan(BaseModel):
     pipeline_run: PipelineRun | None = None
     cloud_deploy_runner: str | None = None
     cloud_deploy_artifact_bucket: str | None = None
+    progressive_delivery: ProgressiveDelivery | None = None
 
     @model_validator(mode="after")
     def validate_platform(self):
@@ -138,11 +140,14 @@ class ProvisioningPlan(BaseModel):
                 raise ValueError("Use a Cloud Deploy runner separate from the deployer.")
             if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]", self.cloud_deploy_artifact_bucket):
                 raise ValueError("Set a valid Cloud Deploy artifact bucket name.")
+        if self.progressive_delivery and (self.platform != "cloud_deploy" or not self.cloud_deploy_runner):
+            raise ValueError("Progressive delivery requires an explicit Cloud Deploy execution account.")
         return self
 
     @property
     def id(self) -> str:
-        return sha256(self.model_dump_json().encode()).hexdigest()
+        exclude = {"progressive_delivery"} if self.progressive_delivery is None else None
+        return sha256(self.model_dump_json(exclude=exclude).encode()).hexdigest()
 
     def operations(self) -> list[dict]:
         parent = f"projects/{self.project}/locations/{self.region}"
@@ -172,7 +177,11 @@ class ProvisioningPlan(BaseModel):
         target = f"{parent}/targets/{target_id}"
         pipeline = f"{parent}/deliveryPipelines/{self.resource_id}"
         target_body = {"name": target, "run": {"location": parent}, "requireApproval": True}
-        if self.cloud_deploy_runner:
+        if self.progressive_delivery:
+            target_body["executionConfigs"] = [self.progressive_delivery.execution(
+                self.cloud_deploy_runner or "", self.cloud_deploy_artifact_bucket or "",
+            )]
+        elif self.cloud_deploy_runner:
             target_body["executionConfigs"] = [{
                 "usages": ["RENDER", "DEPLOY"],
                 "defaultPool": {
@@ -180,7 +189,10 @@ class ProvisioningPlan(BaseModel):
                     "artifactStorage": f"gs://{self.cloud_deploy_artifact_bucket}/cloudarchitect/rendered",
                 },
             }]
-        return [
+        stage = {"targetId": target_id}
+        if self.progressive_delivery:
+            stage["strategy"] = self.progressive_delivery.strategy()
+        operations = [
             {
                 "api": CLOUD_DEPLOY_API, "collection": f"{parent}/targets", "name": target,
                 "params": {"targetId": target_id, "requestId": str(uuid5(NAMESPACE_URL, self.id + "/target"))},
@@ -192,9 +204,17 @@ class ProvisioningPlan(BaseModel):
                     "deliveryPipelineId": self.resource_id,
                     "requestId": str(uuid5(NAMESPACE_URL, self.id + "/pipeline")),
                 },
-                "body": {"name": pipeline, "serialPipeline": {"stages": [{"targetId": target_id}]}},
+                "body": {"name": pipeline, "serialPipeline": {"stages": [stage]}},
             },
         ]
+        if self.progressive_delivery:
+            operation = self.progressive_delivery.automation(pipeline, target_id)
+            operations.append({
+                "api": CLOUD_DEPLOY_API, "collection": f"{pipeline}/automations", "name": operation["name"],
+                "params": {"automationId": AUTOMATION_ID, "requestId": str(uuid5(NAMESPACE_URL, self.id + "/automation"))},
+                "body": operation,
+            })
+        return operations
 
 
 def infrastructure_program(plan: ProvisioningPlan) -> str:

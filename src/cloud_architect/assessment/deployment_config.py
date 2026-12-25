@@ -8,6 +8,8 @@ from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, StringConstraints, model_validator
 
+from .progressive_delivery import ProgressiveDelivery
+
 Name = Annotated[str, StringConstraints(pattern=r"^[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$")]
 ProjectNumber = Annotated[str, StringConstraints(pattern=r"^[0-9]+$")]
 ServiceAccount = Annotated[str, StringConstraints(pattern=r"^[a-z0-9-]+@[a-z0-9.-]+\.iam\.gserviceaccount\.com$")]
@@ -27,6 +29,7 @@ class DeploymentProfile(BaseModel):
     artifact_repository: Name
     image_name: Name
     terraform_state_bucket: Bucket | None = None
+    progressive_delivery: ProgressiveDelivery | None = None
     deployer: ServiceAccount
     builder: ServiceAccount
     runner: ServiceAccount
@@ -37,6 +40,10 @@ class DeploymentProfile(BaseModel):
     @model_validator(mode="after")
     def separate_execution_identities(self):
         identities = [self.deployer, self.builder, self.runner, self.runtime, self.approver, self.api_executor]
+        if policy := self.progressive_delivery:
+            identities.append(policy.automation_account)
+            if any(path.split("/")[1] not in {self.project, self.project_number} for path in policy.alert_policies):
+                raise ValueError("Canary alert policies must belong to the deployment project.")
         configured = [identity for identity in identities if identity]
         if len(set(configured)) != len(configured):
             raise ValueError("Each configured deployment role needs a separate service account within a profile.")

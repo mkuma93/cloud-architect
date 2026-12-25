@@ -6,6 +6,7 @@ import os
 import sys
 from contextlib import ExitStack
 from datetime import UTC, datetime
+from pathlib import Path
 from uuid import uuid4
 
 from pydantic import TypeAdapter
@@ -31,6 +32,7 @@ def main() -> None:
     parser.add_argument("--goal", required=True)
     parser.add_argument("--question", default="")
     parser.add_argument("--constraints", default="")
+    parser.add_argument("--terraform-plan-json", type=Path, help="Review an operator-exported Terraform plan JSON.")
     parser.add_argument("--model", default=os.environ.get("VERTEX_MODEL"))
     scope_args = parser.add_mutually_exclusive_group()
     scope_args.add_argument("--rollout", help="Explicit monitored resource scope as JSON")
@@ -70,6 +72,8 @@ def main() -> None:
         ))
 
         state: AssessmentState = {"workspace": workspace, "question": args.question.strip()}
+        if args.terraform_plan_json is not None:
+            state["terraform_plan_path"] = args.terraform_plan_json
         diagnostics = None
         store = None
         if rollout is not None or deployment is not None or plan is not None or event is not None or bucket:

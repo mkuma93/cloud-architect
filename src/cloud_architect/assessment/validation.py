@@ -58,6 +58,7 @@ class Resource(BaseModel):
 class AssessmentInputRequest(BaseModel):
     question: Text
     why_it_matters: Text
+    blocks_assessment: bool = False
     answer_examples: list[Text] = Field(default_factory=list, max_length=3)
 
 

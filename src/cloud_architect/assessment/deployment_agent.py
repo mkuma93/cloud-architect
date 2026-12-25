@@ -145,6 +145,20 @@ def submit_reviewed_rollout(
         return submit_rollout(plan, approved=True, request=request)
 
 
+def rollout_phase_status(rollout: dict) -> list[dict]:
+    rows = []
+    for phase in rollout.get("phases", []):
+        jobs = phase.get("deploymentJobs", {})
+        rows.append({
+            "phase": phase.get("id"),
+            "state": phase.get("state"),
+            "deploy": jobs.get("deployJob", {}).get("state"),
+            "verify": jobs.get("verifyJob", {}).get("state"),
+            "analysis": jobs.get("analysisJob", {}).get("state"),
+        })
+    return rows
+
+
 def read_rollout_status(receipt: SubmittedRollout) -> dict:
     with cloud_reader("https://www.googleapis.com/auth/cloud-platform.read-only") as get:
         rollout = get(f"{CLOUD_DEPLOY_API}/{receipt.name}")
@@ -157,6 +171,8 @@ def read_rollout_status(receipt: SubmittedRollout) -> dict:
             "expected_revision": receipt.expected_revision,
             "verified": False,
             "failure_reason": rollout.get("deployFailureCause") or rollout.get("failureReason"),
+            "phases": rollout_phase_status(rollout),
+            "automation": rollout.get("metadata", {}).get("automation", {}),
         }
         if (
             state == "SUCCEEDED" and actual

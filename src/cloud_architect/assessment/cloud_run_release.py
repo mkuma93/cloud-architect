@@ -24,7 +24,8 @@ from .deployment_agent import (
 )
 from .deployment_config import DeploymentProfile
 from .deployment_discovery import PIPELINE, READ_ONLY
-from .provisioning_agent import ResourceID
+from .progressive_delivery import AUTOMATION_ID, ProgressiveDelivery
+from .provisioning_agent import ResourceID, _matches
 
 IMAGE = r"[a-zA-Z0-9][a-zA-Z0-9._:/-]*@sha256:[a-f0-9]{64}"
 TAGGED_ARTIFACT_IMAGE = re.compile(
@@ -128,19 +129,21 @@ class CloudRunReleasePlan(BaseModel):
     run_location: Annotated[str, StringConstraints(pattern=r"^projects/[a-z0-9-]+/locations/[a-z0-9-]+$")]
     revision: ResourceID
     manifest_json: str
+    progressive_delivery: ProgressiveDelivery | None = None
 
     @model_validator(mode="after")
     def check_manifest(self):
         if self.inputs.image is None:
             raise ValueError("The release plan must contain a resolved immutable image.")
         manifest = json.loads(self.manifest_json)
-        if manifest != _release_manifest(manifest, self.inputs, self.revision):
+        if manifest != _release_manifest(manifest, self.inputs, self.revision, canary=bool(self.progressive_delivery)):
             raise ValueError("Cloud Run manifest differs from the reviewed release inputs.")
         return self
 
     @property
     def id(self) -> str:
-        return sha256(self.model_dump_json().encode()).hexdigest()
+        exclude = {"progressive_delivery"} if self.progressive_delivery is None else None
+        return sha256(self.model_dump_json(exclude=exclude).encode()).hexdigest()
 
     @property
     def expected_revision(self) -> str:
@@ -169,7 +172,7 @@ def _metadata(data: dict) -> dict:
     return {key: values for key, values in (("annotations", annotations), ("labels", labels)) if values}
 
 
-def _release_manifest(service: dict, inputs: ReleaseInputs, revision: str) -> dict:
+def _release_manifest(service: dict, inputs: ReleaseInputs, revision: str, *, canary: bool = False) -> dict:
     metadata = _metadata(service.get("metadata", {}))
     spec = service.get("spec", {})
     template = spec.get("template", {})
@@ -178,7 +181,11 @@ def _release_manifest(service: dict, inputs: ReleaseInputs, revision: str) -> di
     if len(containers) != 1:
         raise ValueError("This release flow supports an existing Cloud Run service with one container.")
     traffic = spec.get("traffic") or [{"latestRevision": True, "percent": 100}]
-    if len(traffic) != 1 or traffic[0].get("latestRevision") is not True or traffic[0].get("percent") != 100:
+    if canary:
+        if [entry.get("percent", 0) for entry in traffic if entry.get("percent", 0) > 0] != [100]:
+            raise ValueError("Wait for the current traffic split to settle before preparing another canary.")
+        spec = {key: value for key, value in spec.items() if key != "traffic"}
+    elif len(traffic) != 1 or traffic[0].get("latestRevision") is not True or traffic[0].get("percent") != 100:
         raise ValueError("The current service uses pinned or split traffic. Review its traffic strategy before creating this release.")
     for entry in containers[0].get("env", []):
         if "value" in entry and re.search(r"PASSWORD|SECRET|TOKEN|(?:^|_)KEY(?:_|$)", entry.get("name", ""), re.IGNORECASE):
@@ -188,7 +195,7 @@ def _release_manifest(service: dict, inputs: ReleaseInputs, revision: str) -> di
         "metadata": {"name": inputs.service, **metadata},
         "spec": {
             **spec,
-            "traffic": [{"latestRevision": True, "percent": 100}],
+            **({} if canary else {"traffic": [{"latestRevision": True, "percent": 100}]}),
             "template": {
                 **template,
                 "metadata": {"name": revision, **_metadata(template.get("metadata", {}))},
@@ -218,16 +225,27 @@ def _pipeline_location(
             raise ValueError("The release destination and artifact bucket must match the deployment profile.")
         if inputs.image and inputs.image.split("@", 1)[0] != profile.image_path:
             raise ValueError("The selected image must match the deployment profile's Artifact Registry image.")
+        policy = profile.progressive_delivery
         usages = set()
         for config in target.get("executionConfigs", []):
             pool = config.get("defaultPool") or config.get("privatePool") or {}
             account = config.get("serviceAccount") or pool.get("serviceAccount")
             storage = config.get("artifactStorage") or pool.get("artifactStorage") or ""
             bucket = storage.removeprefix("gs://").split("/", 1)[0]
-            if account == profile.runner and bucket == profile.artifact_bucket:
+            worker_pool = config.get("workerPool") or pool.get("workerPool")
+            if account == profile.runner and bucket == profile.artifact_bucket and (
+                not policy or worker_pool == policy.worker_pool
+            ):
                 usages.update(config.get("usages", []))
-        if not {"RENDER", "DEPLOY"} <= usages:
+        required = {"RENDER", "DEPLOY", "VERIFY", "ANALYSIS"} if policy else {"RENDER", "DEPLOY"}
+        if not required <= usages:
             raise ValueError("Configure the target's render and deploy operations to use the profile's runner and artifact bucket.")
+        if policy:
+            if not _matches(stages[0].get("strategy", {}), policy.strategy()):
+                raise ValueError("Provision the Cloud Deploy canary strategy from this deployment profile before creating a release.")
+            automation = get(f"{CLOUD_DEPLOY_API}/{inputs.pipeline}/automations/{AUTOMATION_ID}")
+            if automation.get("suspended") or not _matches(automation, policy.automation(inputs.pipeline, inputs.target)):
+                raise ValueError("Provision the matching Cloud Deploy promotion and rollback automation before creating a release.")
     return location
 
 
@@ -309,20 +327,25 @@ def prepare_cloud_run_release(inputs: ReleaseInputs, *, profile: DeploymentProfi
     revision = f"{inputs.service[:45].rstrip('-')}-{sha256(inputs.model_dump_json().encode()).hexdigest()[:12]}"
     if not revision.startswith(f"{inputs.service}-"):
         raise ValueError("Use a Cloud Run service name of at most 45 characters for generated revision names.")
-    manifest = _release_manifest(service, inputs, revision)
+    policy = profile.progressive_delivery if profile else None
+    manifest = _release_manifest(service, inputs, revision, canary=bool(policy))
     return CloudRunReleasePlan(
         inputs=inputs, run_location=location, revision=revision, manifest_json=json.dumps(manifest, sort_keys=True),
+        progressive_delivery=policy,
     )
 
 
 def release_bundle(plan: CloudRunReleasePlan) -> bytes:
+    skaffold = {
+        "apiVersion": "skaffold/v4beta7", "kind": "Config",
+        "metadata": {"name": plan.inputs.service},
+        "manifests": {"rawYaml": ["service.yaml"]},
+        "deploy": {"cloudrun": {}},
+    }
+    if plan.progressive_delivery:
+        skaffold["verify"] = plan.progressive_delivery.skaffold_verification(plan.expected_revision)
     files = {
-        "skaffold.yaml": json.dumps({
-            "apiVersion": "skaffold/v4beta7", "kind": "Config",
-            "metadata": {"name": plan.inputs.service},
-            "manifests": {"rawYaml": ["service.yaml"]},
-            "deploy": {"cloudrun": {}},
-        }).encode("utf-8"),
+        "skaffold.yaml": json.dumps(skaffold).encode("utf-8"),
         "service.yaml": plan.manifest_json.encode("utf-8"),
     }
     archive = io.BytesIO()
@@ -342,6 +365,8 @@ def submit_cloud_run_release(
         raise ValueError("Approval must match the reviewed release.")
     if profile and (executor, permitted_project) != (profile.deployer, profile.project_number):
         raise ValueError("Use the deployer and project number from the selected deployment profile.")
+    if plan.progressive_delivery != (profile.progressive_delivery if profile else None):
+        raise ValueError("The rollout policy changed. Review a new release.")
     request_id = str(uuid5(NAMESPACE_URL, plan.id))
     inputs = plan.inputs
     runtime = profile.runtime if profile else os.getenv("ASSESSMENT_CLOUD_RUN_RUNTIME_SERVICE_ACCOUNT", "").strip()
@@ -363,7 +388,9 @@ def submit_cloud_run_release(
             return {"release": plan.release_name, "state": existing.get("renderState", "Unknown")}
         with cloud_reader(READ_ONLY) as get:
             current = _service_template(inputs, plan.run_location, get)
-        if json.dumps(_release_manifest(current, inputs, plan.revision), sort_keys=True) != plan.manifest_json:
+        if json.dumps(_release_manifest(
+            current, inputs, plan.revision, canary=bool(plan.progressive_delivery),
+        ), sort_keys=True) != plan.manifest_json:
             raise ValueError("The service configuration changed. Prepare and approve a new release plan.")
         bucket = request("GET", f"https://storage.googleapis.com/storage/v1/b/{inputs.bucket}")
         if str(bucket.get("projectNumber")) != permitted_project:

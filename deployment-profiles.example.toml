@@ -24,4 +24,15 @@ runtime = "cloud-architect-runtime@my-staging-project.iam.gserviceaccount.com"
 # api_executor = "cloud-architect-api-executor@my-staging-project.iam.gserviceaccount.com"
 # approver = "cloud-architect-approver@my-staging-project.iam.gserviceaccount.com"
 
+# Optional. Enable per Cloud Run profile after preparing the verifier and alert policies.
+# [profiles.progressive_delivery]
+# percentages = [10, 25, 50]
+# verification_image = "asia-south1-docker.pkg.dev/my-staging-project/staging-repo/cloud-run-verifier@sha256:REPLACE_WITH_DIGEST"
+# verification_path = "/health"
+# alert_policies = ["projects/my-staging-project/alertPolicies/123456789"]
+# automation_account = "cloud-architect-automation@my-staging-project.iam.gserviceaccount.com"
+# analysis_seconds = 300
+# phase_wait_seconds = 0
+# worker_pool = "projects/my-staging-project/locations/asia-south1/workerPools/private-deploy"
+
 # Add another [[profiles]] block for each additional project/application pair.

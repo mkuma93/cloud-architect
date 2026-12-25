@@ -4,6 +4,7 @@ import json
 import re
 from collections.abc import Callable
 from dataclasses import asdict
+from pathlib import Path
 from typing import TypedDict
 
 from google.auth.exceptions import GoogleAuthError
@@ -14,10 +15,11 @@ from ..services.search import DocumentationSearchError, SearchResult, search_gcp
 from ..services.workspace import WorkspaceSession
 from . import access_checks, dependency_checks
 from .archify import deliver_archify
-from .cloud_run_discovery import discover_cloud_run_targets
+from .baseline_review import review_baseline_plan
+from .cloud_run_discovery import discover_cloud_run_access
 from .diagrams import build_archify_specs, build_architecture_diagrams
 from .execution_capabilities import execution_capabilities
-from .planner import AssessmentPlan, build_planner_workflow, plan_assessment
+from .planner import DEFAULT_TASKS, AssessmentPlan, AssessmentTask, build_planner_workflow, plan_assessment
 from .prompts import prompt_manifest, prompt_text
 from .rollout_diagnostics import DiagnosticScope
 from .rollout_planning import DeploymentRecord, resolve_deployment
@@ -66,6 +68,18 @@ def verify_assessment_requirements(
     services = collect(
         "Cloud Run services", lambda: access_checks.verify_cloud_run_targets(project, targets), [],
     ) if targets else []
+    live_members = {
+        f"serviceAccount:{account}"
+        for service in services if service.get("status") == "Service found"
+        if (account := (service.get("configured_template") or {}).get("runtime_service_account"))
+    }
+    for grant in report.get("scripted_iam_grants", []):
+        if grant["project"] == project and grant["scope"] == "project" and grant["member"] in live_members:
+            requirements.append(AccessRequirement(
+                kind="iam", resource=project, identity=grant["member"],
+                access_needed=grant["role"], rationale="Check the direct grant declared in the bootstrap script.",
+                iam_member=grant["member"], iam_role=grant["role"], iam_scope="project", evidence=[],
+            ))
     iam = collect(
         "Project IAM", lambda: access_checks.verify_project_iam(project, requirements), None,
     ) if any(item.kind == "iam" for item in requirements) else None
@@ -120,6 +134,12 @@ class AssessmentState(TypedDict, total=False):
     workspace_evidence: dict
     workspace_findings: WorkspaceFindings
     cloud_run_targets: list[dict]
+    scripted_iam_grants: list[dict]
+    inspection_project: str | None
+    resource_inspection: dict
+    iam_review: dict
+    baseline_review: dict
+    terraform_plan_path: Path
     documentation_query: str
     documentation: list[SearchResult]
     documentation_gap: str
@@ -128,6 +148,9 @@ class AssessmentState(TypedDict, total=False):
     report: str
     plan: AssessmentPlan
     planner_follow_up: list[str]
+    pending_tasks: list[AssessmentTask]
+    plan_round: int
+    resuming: bool
     prior_verification: dict
     user_inputs: list[str]
     user_input_context: dict[str, str]
@@ -171,6 +194,7 @@ def _evidence_sources(state: AssessmentState) -> dict:
             "checked_at": target.get("checked_at"),
             "region": target.get("region"),
             "latest_ready_revision": target.get("latest_ready_revision"),
+            "runtime_service_account": template.get("runtime_service_account"),
             "vpc_egress": template.get("vpc_egress"),
             "qdrant_location_hint": template.get("qdrant_location_hint"),
             "containers": template.get("containers", []),
@@ -182,7 +206,43 @@ def _evidence_sources(state: AssessmentState) -> dict:
         }
         for index, item in enumerate(state.get("user_inputs", []), start=1)
     }
-    return state["workspace_evidence"] | documentation | diagnostics | framework | prior_runtime | user_evidence
+    access_evidence = {}
+    records = [
+        target for target in state["cloud_run_targets"] if target.get("runtime_service_account")
+    ] + state.get("scripted_iam_grants", [])
+    for number, record in enumerate(records, start=1):
+        access_evidence[f"I{number}"] = {
+            **record,
+            "status": "scripted",
+            "citation": {"source": record["source"], "line_start": record["line"], "status": "scripted"},
+        }
+    verification = state.get("prior_verification", {})
+    checked_bindings = {
+        f"J{number}": {
+            "title": f"Prior direct project IAM check for {pair}",
+            "project": verification.get("project"), "binding": pair,
+            "status": check.get("status"), "detail": check.get("detail"),
+        }
+        for number, (pair, check) in enumerate(
+            ((verification.get("iam") or {}).get("roles") or {}).items(), start=1,
+        )
+    }
+    bucket_evidence = {
+        f"B{number}": {"status": "observed", **bucket, "project": state["resource_inspection"]["project"]}
+        for number, bucket in enumerate(state.get("resource_inspection", {}).get("buckets", []), start=1)
+    }
+    specialist_evidence = {
+        citation: {"title": title, **state[key]}
+        for key, citation, title in (
+            ("iam_review", "J0", "IAM specialist findings"),
+            ("baseline_review", "T1", "Terraform baseline plan check"),
+        )
+        if key in state
+    }
+    return (
+        state["workspace_evidence"] | documentation | diagnostics | framework |
+        prior_runtime | user_evidence | access_evidence | checked_bindings | bucket_evidence | specialist_evidence
+    )
 
 
 def build_assessment_agent(
@@ -196,21 +256,159 @@ def build_assessment_agent(
     """Hand the assessment to the planner and return its validated report."""
 
     def plan(state: AssessmentState) -> dict:
-        return {"plan": plan_assessment(
+        previous = state.get("plan")
+        findings = state.get("workspace_findings")
+        workspace = state["workspace"]
+        targets, grants = state.get("cloud_run_targets", []), state.get("scripted_iam_grants", [])
+        if previous is None and workspace.root and not workspace.greenfield:
+            targets, grants = discover_cloud_run_access(workspace.root)
+        scripted_projects = {target["project"] for target in targets if target.get("project")}
+        project = (state.get("prior_verification") or {}).get("project")
+        if not project and len(scripted_projects) == 1:
+            project = next(iter(scripted_projects))
+        if workspace.greenfield or not project or not access_checks.PROJECT.fullmatch(project):
+            project = None
+        diagnostics_available = "rollout" in state or "deployment" in state
+        feedback = {
+            "prior_verification": state.get("prior_verification", {}),
+            "user_input_context": state.get("user_input_context", {}),
+        }
+        if previous is not None:
+            feedback.update({
+                "previous_plan": previous.model_dump(),
+                "workspace_findings": findings.model_dump() if findings is not None else None,
+                "scripted_cloud_run_targets": state.get("cloud_run_targets", []),
+                "scripted_iam_grants": state.get("scripted_iam_grants", []),
+                "documentation": [asdict(item) for item in state["documentation"][:5]],
+                "documentation_gap": state["documentation_gap"],
+                "diagnosis": state.get("diagnosis"),
+                "resource_inspection": state.get("resource_inspection"),
+                "iam_review": state.get("iam_review"),
+                "baseline_review": state.get("baseline_review"),
+                "pending_tasks_before_reply": state.get("pending_tasks", []) if state.get("resuming") else [],
+            })
+        assessment_plan = plan_assessment(
             reason, state["workspace"], state["question"], [label for label, _ in PUBLIC_TOPICS],
-            diagnostics_available="rollout" in state or "deployment" in state,
+            diagnostics_available=diagnostics_available,
             user_inputs=state.get("user_inputs", []),
-        )}
+            feedback=feedback,
+            inspection_project=project,
+        )
+        requested = assessment_plan.tasks
+        if requested is None:
+            requested = DEFAULT_TASKS if previous is None else (
+                state.get("pending_tasks", []) if state.get("resuming") else ()
+            )
+        tasks = list(dict.fromkeys(
+            task for task in requested if task != "investigate_rollout" or diagnostics_available
+        ))
+        if not project or "resource_inspection" in state:
+            tasks = [task for task in tasks if task != "inspect_resources"]
+        if not project or "iam_review" in state:
+            tasks = [task for task in tasks if task != "review_iam"]
+        if "baseline_review" in state:
+            tasks = [task for task in tasks if task != "review_baseline"]
+        elif state.get("terraform_plan_path") and "review_baseline" not in tasks:
+            tasks.append("review_baseline")
+        if "review_baseline" in tasks:
+            tasks.remove("review_baseline")
+            tasks.append("review_baseline")
+        request = assessment_plan.input_request
+        if project and "resource_inspection" not in state and request and (
+            "inspect_resources" in tasks or re.search(r"\bbuckets?\b", request.question, re.IGNORECASE)
+        ):
+            assessment_plan.input_request = None
+            tasks = ["inspect_resources", *(task for task in tasks if task != "inspect_resources")]
+        assessment_plan.review_results = bool(tasks) and (
+            assessment_plan.review_results or bool(
+                {"investigate_rollout", "inspect_resources", "review_iam", "review_baseline"}.intersection(tasks)
+            )
+        )
+        return {
+            "plan": assessment_plan,
+            "pending_tasks": tasks,
+            "plan_round": state.get("plan_round", -1) + 1,
+            "resuming": False,
+            "workspace_findings": findings if findings is not None else WorkspaceFindings(findings=[], unknowns=[]),
+            "workspace_evidence": state.get("workspace_evidence", {}),
+            "cloud_run_targets": targets,
+            "scripted_iam_grants": grants,
+            "inspection_project": project,
+            "planner_follow_up": state.get("planner_follow_up", []),
+            "documentation": state.get("documentation", []),
+            "documentation_gap": state.get("documentation_gap", ""),
+        }
+
+    def wait_for_input(state: AssessmentState) -> dict:
+        request = state["plan"].input_request
+        return {"report": json.dumps({
+            "status": "awaiting_input",
+            "summary": request.why_it_matters,
+            "resources": [],
+            "greenfield": state["workspace"].greenfield,
+            "original_question": state["question"],
+            "access_verification": state.get("prior_verification", {}),
+            "resource_inspection": state.get("resource_inspection"),
+            "iam_review": state.get("iam_review"),
+            "baseline_review": state.get("baseline_review"),
+            "input_request": request.model_dump(),
+        })}
 
     def retrieve_workspace(state: AssessmentState) -> dict:
         workspace = state["workspace"]
         findings, evidence = investigate_workspace(
             workspace, lambda: state["plan"], embed_model, workspace_reason or reason,
         )
+        targets, grants = state["cloud_run_targets"], state["scripted_iam_grants"]
+        if workspace.root and workspace.greenfield:
+            targets, grants = discover_cloud_run_access(workspace.root)
         return {
             "workspace_findings": findings, "workspace_evidence": evidence,
-            "cloud_run_targets": discover_cloud_run_targets(workspace.root) if workspace.root is not None else [],
+            "cloud_run_targets": targets, "scripted_iam_grants": grants,
         }
+
+    def inspect_resources(state: AssessmentState) -> dict:
+        project = state["inspection_project"]
+        try:
+            evidence = dependency_checks.verify_project_buckets(project, state["workspace"].root)
+        except (GoogleAuthError, RuntimeError) as exc:
+            evidence = {
+                "project": project, "buckets": [],
+                "gap": f"Could not list project buckets. Check storage.buckets.list access. ({type(exc).__name__})",
+            }
+        return {"resource_inspection": evidence}
+
+    def review_iam(state: AssessmentState) -> dict:
+        verified = verify_assessment_requirements({
+            "cloud_run_targets": state["cloud_run_targets"],
+            "scripted_iam_grants": state.get("scripted_iam_grants", []),
+        }, state["inspection_project"], {})
+        return {"iam_review": {
+            "project": verified["project"],
+            "runtime_identities": [{
+                "service": item["service"], "status": item["status"],
+                "service_account": (item.get("configured_template") or {}).get("runtime_service_account"),
+            } for item in verified["cloud_run"]],
+            "declared_grants": state.get("scripted_iam_grants", []),
+            "direct_project_checks": verified["iam"],
+            "direct_bucket_checks": [{
+                "bucket": item["name"], "bindings": item["direct_bindings"],
+            } for item in state.get("resource_inspection", {}).get("buckets", []) if "direct_bindings" in item],
+            "gaps": [*verified["gaps"], "Inherited, conditional, and other resource-level access may need separate checks."],
+        }}
+
+    def review_baseline(state: AssessmentState) -> dict:
+        if path := state.get("terraform_plan_path"):
+            try:
+                result = review_baseline_plan(path)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                result = {"status": "unverified", "reason": f"Terraform plan JSON could not be reviewed ({type(exc).__name__})."}
+        else:
+            result = {
+                "status": "unverified",
+                "reason": "No Terraform plan JSON was supplied. Check existing state ownership and generate an import-only plan.",
+            }
+        return {"baseline_review": result}
 
     def retrieve_documentation(state: AssessmentState) -> dict:
         workspace = state["workspace"]
@@ -293,12 +491,29 @@ def build_assessment_agent(
             "evidence": _evidence_sources(state),
             "workspace_findings": state["workspace_findings"].model_dump(),
             "cloud_run_script_targets": state["cloud_run_targets"],
+            "resource_inspection": state.get("resource_inspection"),
+            "iam_review": state.get("iam_review"),
+            "baseline_review": state.get("baseline_review"),
             "documentation_gap": state["documentation_gap"],
             "rollout_diagnosis": state.get("diagnosis"),
         }
         return (
             prompt_text("orchestrator_assess") + "\n"
             + f"Allowed citation IDs: {', '.join(context['evidence'])}.\n"
+            + "I-prefix evidence describes service-account assignments and IAM grants declared in scripts. "
+            "Preserve their scope and condition, and use the V-prefix runtime_service_account when it is available "
+            "for the exact service. Scripted grants describe intent, and their existence and necessity require "
+            "separate evidence. Use kind iam for permissions, with the role, principal and scope when known. "
+            "Use kind api only for service enablement.\n"
+            "J-prefix evidence records direct project IAM checks and cannot establish inherited or resource-level grants.\n"
+            "T1 checks the recorded Terraform resource actions. Confirm exact import scope and state ownership "
+            "independently. Never describe an unreviewed baseline as verified or ready to apply.\n"
+            "If unresolved uncertainty would materially change the recommendation and available evidence cannot "
+            "resolve it, return an input_request for the conversation. Group related questions where useful "
+            "and explain which decisions depend on the answers. "
+            "Ask for non-secret evidence or an explicit choice and keep the recommendation conditional.\n"
+            "Set input_request.blocks_assessment to true when the operator explicitly asks you to pause "
+            "for this answer or the missing answer prevents a safe recommendation.\n"
             + f"Required settings by resource type: {json.dumps(SERVICE_SETTINGS)}\n"
             f"Positive integer settings and units: {json.dumps(NUMERIC_SETTINGS)}\n\n"
             + json.dumps(context)
@@ -340,6 +555,10 @@ def build_assessment_agent(
         result["planner_follow_up"] = state["planner_follow_up"]
         result["architecture_model_version"] = 1
         result["greenfield"] = state["workspace"].greenfield
+        if report.input_request and report.input_request.blocks_assessment:
+            result["status"] = "awaiting_input"
+            result["original_question"] = state["question"]
+            result["access_verification"] = state.get("prior_verification", {})
         result["prompt_registry"] = prompt_manifest()
         result["validation_coverage"] = {
             resource.id: (
@@ -349,6 +568,12 @@ def build_assessment_agent(
             for resource in report.resources
         }
         result["cloud_run_targets"] = state["cloud_run_targets"]
+        if "resource_inspection" in state:
+            result["resource_inspection"] = state["resource_inspection"]
+        for key in ("iam_review", "baseline_review"):
+            if key in state:
+                result[key] = state[key]
+        result["scripted_iam_grants"] = state.get("scripted_iam_grants", [])
         findings = state["workspace_findings"]
         result["current_architecture"] = {
             "services": [item.model_dump() for item in findings.services],
@@ -392,7 +617,9 @@ def build_assessment_agent(
     graph.add_node("planner", build_planner_workflow(
         AssessmentState, plan=plan, inspect_workspace=retrieve_workspace,
         search_docs=retrieve_documentation, diagnose=investigate_rollout,
-        assess=write_assessment, validate=validate_output,
+        assess=write_assessment, validate=validate_output, wait_for_input=wait_for_input,
+        inspect_resources=inspect_resources,
+        review_iam=review_iam, review_baseline=review_baseline,
     ))
     graph.add_edge(START, "planner")
     graph.add_edge("planner", END)

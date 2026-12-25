@@ -1,5 +1,5 @@
 from cloud_architect.assessment.access_checks import check_cloud_run_targets
-from cloud_architect.assessment.cloud_run_discovery import discover_cloud_run_targets
+from cloud_architect.assessment.cloud_run_discovery import discover_cloud_run_access, discover_cloud_run_targets
 
 
 def test_resolves_service_from_script_and_checks_exact_cloud_run_target(tmp_path):
@@ -45,3 +45,23 @@ def test_resolves_service_from_script_and_checks_exact_cloud_run_target(tmp_path
     assert checked[0]["configured_template"]["qdrant_location_hint"]["region"] == "australia-southeast1-0"
     assert "cluster-secret" not in str(checked)
     assert "do-not-copy" not in str(checked)
+
+
+def test_discovers_runtime_identity_and_bootstrap_role_loop(tmp_path):
+    (tmp_path / "deploy.sh").write_text(
+        'PROJECT_ID="${PROJECT_ID:-demo-project}"\n'
+        'SA_NAME="${SERVICE_ACCOUNT:-demo-runtime}"\n'
+        'SA_EMAIL="${SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"\n'
+        'gcloud run deploy api --project="$PROJECT_ID" --region=us-central1 --service-account="$SA_EMAIL"\n'
+        'for ROLE in \\\n'
+        '  roles/storage.objectViewer \\\n'
+        '  roles/pubsub.publisher\n'
+        'do\n'
+        '  gcloud projects add-iam-policy-binding "$PROJECT_ID" --member="serviceAccount:$SA_EMAIL" --role="$ROLE"\n'
+        'done\n'
+    )
+    targets, grants = discover_cloud_run_access(tmp_path)
+    account = "demo-runtime@demo-project.iam.gserviceaccount.com"
+    assert targets[0]["runtime_service_account"] == account
+    assert {grant["role"] for grant in grants} == {"roles/storage.objectViewer", "roles/pubsub.publisher"}
+    assert all(grant["member"] == f"serviceAccount:{account}" and grant["line"] == 9 for grant in grants)

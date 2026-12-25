@@ -400,7 +400,7 @@ def test_deployment_verification_proposal_requires_retrieved_evidence():
         validate_assessment(json.dumps(report), {"D1"})
 
 
-def test_orchestrator_receives_findings_and_citations_without_raw_code(tmp_path):
+def test_planner_reads_source_before_assessor_receives_cited_findings(tmp_path):
     src = tmp_path / "src"
     src.mkdir()
     (src / "app.py").write_text("print('raw-workspace-marker')")
@@ -416,14 +416,20 @@ def test_orchestrator_receives_findings_and_citations_without_raw_code(tmp_path)
         })
 
     def orchestrator(prompt):
-        assert "raw-workspace-marker" not in prompt
         if "Draft one focused workspace task brief" in prompt:
             assert "Deploy API" in prompt
+            assert "src/app.py" in prompt
+            assert "raw-workspace-marker" in prompt
             return json.dumps({
                 "question": "Which entry point starts the API?",
                 "decision": "Choose a deployment unit",
                 "scope": "Python startup code",
+                "application_objective": "Run a Python application entry point.",
+                "application_evidence": ["src/app.py", "unseen.py"],
             })
+        assert "raw-workspace-marker" not in prompt
+        assert "Run a Python application entry point." in prompt
+        assert "unseen.py" not in prompt
         assert "The app has a Python entry point." in prompt
         assert '"planner_follow_up": ["Deployment target is unknown."]' in prompt
         assert '"V2": {"title": "Prior Cloud Run template observation for api"' in prompt
@@ -449,6 +455,139 @@ def test_orchestrator_receives_findings_and_citations_without_raw_code(tmp_path)
     sources = json.loads(result["report"])["sources"]
     assert sources["W1"]["source"] == "src/app.py"
     assert "V1" not in sources and sources["V2"]["vpc_egress"] == {"configured": False}
+
+
+def test_planner_replans_from_specialist_feedback_and_waits_for_user(tmp_path):
+    (tmp_path / "app.py").write_text("print('checkout')")
+    calls = []
+
+    def planner(prompt):
+        calls.append("plan")
+        brief = {"question": "Check checkout", "decision": "Choose capacity", "scope": "Checkout"}
+        if len(calls) == 1:
+            return json.dumps({**brief, "tasks": ["retrieve_workspace"], "review_results": True})
+        assert "Peak p95 latency is missing." in prompt
+        return json.dumps({
+            **brief,
+            "tasks": [],
+            "input_request": {
+                "question": "Can you share peak p95 latency?",
+                "why_it_matters": "Capacity depends on latency under peak load.",
+            },
+        })
+
+    def expert(prompt):
+        calls.append("workspace")
+        return json.dumps({"findings": [], "unknowns": ["Peak p95 latency is missing."]})
+
+    def unexpected_search(query):
+        pytest.fail("The orchestrator ran a task that the Planner did not select")
+
+    agent = build_assessment_agent(
+        reason=planner, workspace_reason=expert,
+        embed_model=LocalTermEmbedding(), search=unexpected_search,
+    )
+    result = agent.invoke({
+        "workspace": open_workspace(str(tmp_path), "Assess checkout"),
+        "question": "Can checkout capacity be reduced?",
+    })
+    assert calls == ["plan", "workspace", "plan"]
+    report = json.loads(result["report"])
+    assert report["status"] == "awaiting_input"
+    assert report["original_question"] == "Can checkout capacity be reduced?"
+    assert report["input_request"]["question"] == "Can you share peak p95 latency?"
+
+
+def test_planner_inspects_known_project_before_asking_about_buckets(tmp_path, monkeypatch):
+    from cloud_architect.assessment import dependency_checks
+
+    (tmp_path / "deploy.sh").write_text("gcloud run deploy api --project=demo-project --region=us-central1\n")
+    (tmp_path / "config.prod.yaml").write_text('bucket: "demo-app-data"\n')
+    events = []
+
+    def get(url):
+        if "/iam?" in url:
+            events.append("bucket IAM")
+            return {"bindings": [{"role": "roles/storage.objectViewer", "members": ["group:ops@example.com"]}]}
+        events.append("list buckets")
+        return {"items": [{"name": "demo-app-data", "location": "US"}]}
+
+    monkeypatch.setattr(dependency_checks, "verify_project_buckets", lambda project, root:
+                        dependency_checks.inspect_project_buckets(project, root, get))
+
+    def reason(prompt):
+        if not events:
+            events.append("initial plan")
+            question = "Which bucket does the app use?"
+        else:
+            assert "demo-app-data" in prompt
+            assert "config.prod.yaml" in prompt
+            assert "roles/storage.objectViewer" in prompt
+            events.append("replan")
+            question = "Should the existing app bucket be imported into Terraform?"
+        return json.dumps({
+            "question": "Assess buckets",
+            "decision": "Define Terraform scope",
+            "scope": "Application storage",
+            "tasks": [],
+            "input_request": {"question": question, "why_it_matters": "This determines Terraform ownership."},
+        })
+
+    agent = build_assessment_agent(reason=reason, embed_model=LocalTermEmbedding())
+    result = agent.invoke({
+        "workspace": open_workspace(str(tmp_path), "Assess existing storage"),
+        "question": "What bucket should Terraform manage?",
+    })
+    report = json.loads(result["report"])
+    assert events == ["initial plan", "list buckets", "bucket IAM", "replan"]
+    assert report["input_request"]["question"] == "Should the existing app bucket be imported into Terraform?"
+    assert report["resource_inspection"]["buckets"][0]["name"] == "demo-app-data"
+
+
+def test_planner_routes_iam_and_terraform_reviews_before_replanning(tmp_path, monkeypatch):
+    from cloud_architect.assessment import orchestrator
+
+    (tmp_path / "deploy.sh").write_text("gcloud run deploy api --project=demo-project --region=us-central1\n")
+    plan_file = tmp_path / "plan.json"
+    plan_file.write_text(json.dumps({
+        "format_version": "1.2", "complete": True, "resource_changes": [{
+            "address": "google_storage_bucket.app", "type": "google_storage_bucket",
+            "change": {"actions": ["no-op"], "importing": {"id": "demo-app"}},
+        }],
+    }))
+    events = []
+
+    def verify(report, project, names):
+        assert project == "demo-project"
+        events.append("iam")
+        return {"project": project, "cloud_run": [], "iam": None, "gaps": []}
+
+    monkeypatch.setattr(orchestrator, "verify_assessment_requirements", verify)
+
+    def reason(prompt):
+        brief = {"question": "Can we import?", "decision": "Adopt a baseline", "scope": "Existing deployment"}
+        if not events:
+            events.append("plan")
+            return json.dumps({**brief, "tasks": ["review_baseline", "review_iam"]})
+        assert events == ["plan", "iam"]
+        assert '"status": "import_only"' in prompt
+        assert '"iam_review"' in prompt
+        return json.dumps({**brief, "tasks": [], "input_request": {
+            "question": "Who owns the Terraform state?", "why_it_matters": "Avoid double management.",
+        }})
+
+    agent = build_assessment_agent(reason=reason, embed_model=LocalTermEmbedding())
+    result = agent.invoke({
+        "workspace": open_workspace(str(tmp_path), "Adopt Terraform"),
+        "question": "Check IAM and plan", "terraform_plan_path": plan_file,
+    })
+    assert json.loads(result["report"])["baseline_review"]["status"] == "import_only"
+    plan_file.write_text(json.dumps({
+        "format_version": "1.2", "complete": True, "resource_changes": [{
+            "address": "google_storage_bucket.app", "change": {"actions": ["delete", "create"]},
+        }],
+    }))
+    assert orchestrator.review_baseline_plan(plan_file)["status"] == "changes_detected"
 
 
 def test_validation_checks_rate_limit_units_and_bigtable_fields():

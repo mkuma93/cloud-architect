@@ -1,11 +1,71 @@
 import json
+import shutil
 from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 
 
-def test_greenfield_assessment_form_runs_graph_and_displays_report(tmp_path, monkeypatch):
+@pytest.fixture
+def isolated_streamlit_app(tmp_path_factory, monkeypatch):
+    source = Path(__file__).resolve().parents[1] / "streamlit_app.py"
+    app = tmp_path_factory.mktemp("streamlit-app") / source.name
+    shutil.copyfile(source, app)
+    monkeypatch.delenv("CLOUDARCHITECT_DEPLOYMENT_CONFIG", raising=False)
+    return app
+
+
+def test_planner_asks_and_follows_up_in_chat(tmp_path, monkeypatch, isolated_streamlit_app):
+    from cloud_architect.assessment import vertex
+
+    app_test = pytest.importorskip("streamlit.testing.v1").AppTest
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "demo")
+    monkeypatch.delenv("VERTEX_MODEL", raising=False)
+    prompts = []
+
+    @contextmanager
+    def model(*args):
+        def reason(prompt):
+            prompts.append(prompt)
+            brief = {
+                "question": "Assess the application.",
+                "decision": "Choose a baseline.",
+                "scope": "Runtime and data.",
+            }
+            if len(prompts) == 1:
+                return json.dumps({**brief, "tasks": ["review_baseline"]})
+            assert "No Terraform plan JSON was supplied" in prompt
+            return json.dumps({
+                **brief,
+                "input_request": {
+                    "question": (
+                        "Where must data stay? What peak traffic do you expect?"
+                        if len(prompts) == 2 else "Which Australian region should we use?"
+                    ),
+                    "why_it_matters": "These answers affect the deployment baseline.",
+                },
+            })
+        yield reason
+
+    monkeypatch.setattr(vertex, "vertex_reasoner", model)
+    app = app_test.from_file(isolated_streamlit_app).run()
+    app.text_input[0].set_value(str(tmp_path))
+    app.text_input[1].set_value("Deploy an API")
+    next(field for field in app.selectbox if field.label == "Vertex AI model").set_value("gemini-3.7-flash")
+    next(button for button in app.button if button.label == "Generate proposal").click().run()
+    assert not app.exception and not app.error
+    assert "Where must data stay?" in app.chat_message[0].text[0].value
+    before_reply = app.session_state["paused_assessment"]["baseline_review"]
+    app.chat_input[0].set_value("Australia, 20 requests per second.").run()
+    assert not app.exception and not app.error
+    assert len(prompts) == 3
+    assert app.session_state["paused_assessment"]["baseline_review"] == before_reply
+    assert "Australia, 20 requests per second." in prompts[-1]
+    assert "Which Australian region" in app.chat_message[-1].text[0].value
+    assert all(button.label != "Resume assessment" for button in app.button)
+
+
+def test_greenfield_assessment_form_runs_graph_and_displays_report(tmp_path, monkeypatch, isolated_streamlit_app):
     app_test = pytest.importorskip("streamlit.testing.v1").AppTest
     monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "demo")
     monkeypatch.setenv("ASSESSMENT_DEPLOYER_SERVICE_ACCOUNT", "deployer@demo.iam.gserviceaccount.com")
@@ -271,7 +331,7 @@ def test_greenfield_assessment_form_runs_graph_and_displays_report(tmp_path, mon
     )
     monkeypatch.setattr("sys.platform", "darwin")
     app = app_test.from_file(
-        Path(__file__).resolve().parents[1] / "streamlit_app.py", default_timeout=20,
+        isolated_streamlit_app, default_timeout=20,
     ).run()
     next(button for button in app.button if button.label == "Browse…").click().run()
     assert app.session_state["workspace_preview"][1] == {}
@@ -333,11 +393,9 @@ def test_greenfield_assessment_form_runs_graph_and_displays_report(tmp_path, mon
     next(field for field in app.selectbox if field.label == "Infrastructure to create").set_value("vertex_ai").run()
     next(field for field in app.text_input if field.label == "New resource ID").set_value("staging-model")
     next(button for button in app.button if button.label == "Check provisioning API").click().run()
-    next(button for button in app.button if button.label == "Create approved resources").click().run()
+    assert all(button.label != "Create approved resources" for button in app.button)
+    assert any("Persistent infrastructure requires Terraform" in item.value for item in app.info)
     assert not provisioned
-    next(field for field in app.checkbox if field.label.startswith("I approve creating exactly")).check()
-    next(button for button in app.button if button.label == "Create approved resources").click().run()
-    assert len(provisioned) == 1 and provisioned[0].platform == "vertex_ai"
     assert not submissions
     next(field for field in app.selectbox if field.label == "Infrastructure to create").set_value("vertex_pipeline").run()
     next(field for field in app.text_area if field.label == "Container stages and dependencies (JSON)").set_value(
@@ -345,27 +403,13 @@ def test_greenfield_assessment_form_runs_graph_and_displays_report(tmp_path, mon
     )
     next(button for button in app.button if button.label == "Compile Kubeflow pipeline").click().run()
     assert len(compiled_recipes) == 1 and compiled_recipes[0].stages[0].id == "train"
-    assert not app.error and len(provisioned) == 1 and not submissions
+    assert not app.error and not provisioned and not submissions
     assert len(pipeline_lookups) == 2
     next(field for field in app.selectbox if field.label == "Infrastructure to create").set_value("cloud_deploy").run()
     next(field for field in app.text_input if field.label == "New resource ID").set_value("new-pipeline")
     next(button for button in app.button if button.label == "Check provisioning API").click().run()
-    next(field for field in app.checkbox if field.label.startswith("I approve creating exactly")).check()
-    next(button for button in app.button if button.label == "Create approved resources").click().run()
-    assert len(provisioned) == 2
-    assert all(item.value != "2. Prepare the Cloud Run release" for item in app.subheader)
-    next(button for button in app.button if button.label == "Continue approved infrastructure setup").click().run()
-    assert len(provisioned) == 3 and provisioned[1] == provisioned[2]
-    assert any("new-pipeline → new-pipeline" in item.value for item in app.success)
-    assert any("2. Prepare the Cloud Run release" in item.value for item in app.subheader)
-    assert len(pipeline_lookups) == 2
-    next(field for field in app.radio if field.label == "Deployment view").set_value(
-        "Cloud Deploy status and infrastructure"
-    ).run()
-    assert any(item.value == "Cloud Deploy status" for item in app.subheader)
-    assert any(item.label == "Create deployment infrastructure" for item in app.expander)
-    next(field for field in app.radio if field.label == "Deployment view").set_value("Release and rollout").run()
-    next(button for button in app.button if button.label == "Choose another pipeline or use an existing release").click().run()
+    assert any("Persistent infrastructure requires Terraform" in item.value for item in app.info)
+    assert not provisioned
     pipeline_present.append(True)
     next(button for button in app.button if button.label == "Refresh Cloud Deploy status").click().run()
     assert next(field for field in app.selectbox if field.label == "Delivery pipeline").value == pipeline_name
@@ -463,11 +507,11 @@ def test_greenfield_assessment_form_runs_graph_and_displays_report(tmp_path, mon
     assert any("Version 2 · Ready for review" in item.value for item in app.info)
 
 
-def test_local_reviewers_can_enter_their_own_project(monkeypatch):
+def test_local_reviewers_can_enter_their_own_project(monkeypatch, isolated_streamlit_app):
     app_test = pytest.importorskip("streamlit.testing.v1").AppTest
     monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
     app = app_test.from_file(
-        Path(__file__).resolve().parents[1] / "streamlit_app.py", default_timeout=20,
+        isolated_streamlit_app, default_timeout=20,
     ).run()
     project = next(field for field in app.text_input if field.label == "Your Google Cloud project for Gemini")
     assert project.value == ""

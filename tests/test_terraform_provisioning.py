@@ -52,7 +52,7 @@ def test_unapproved_actions_cannot_be_applied(actions, address):
         }))
 
 
-def test_apply_uses_exact_saved_plan(monkeypatch, scoped_infrastructure):
+def test_apply_uses_exact_saved_plan(monkeypatch, scoped_infrastructure, tmp_path):
     plan, profile = scoped_infrastructure
     calls = []
 
@@ -74,6 +74,8 @@ def test_apply_uses_exact_saved_plan(monkeypatch, scoped_infrastructure):
     def run(executable, directory, *args, **kwargs):
         assert executable == "/trusted/terraform"
         calls.append(args)
+        if args[0] == "init":
+            (directory / ".terraform.lock.hcl").write_bytes(b"locked provider")
         if args[0] == "plan":
             (directory / "review.tfplan").write_bytes(b"saved planned operations")
         if args[:2] == ("show", "-json"):
@@ -87,7 +89,11 @@ def test_apply_uses_exact_saved_plan(monkeypatch, scoped_infrastructure):
     monkeypatch.setattr(terraform, "deployment_request", request_for)
     monkeypatch.setattr(terraform.shutil, "which", lambda name: "/trusted/terraform")
     monkeypatch.setattr(terraform, "_terraform", run)
-    reviewed = terraform.prepare_terraform_plan(plan, profile)
+    reviewed = terraform.prepare_terraform_plan(plan, profile, tmp_path)
+    project_files = tmp_path / "infra" / "cloudarchitect" / profile.project / profile.region / profile.pipeline
+    assert reviewed.workspace_directory == project_files
+    assert {file.name for file in project_files.iterdir()} == {"main.tf.json", ".terraform.lock.hcl"}
+    assert (project_files / "main.tf.json").read_text() == terraform.terraform_configuration(plan, profile)
     assert [command[0] for command in calls] == ["init", "plan", "show", "show"]
     with pytest.raises(ValueError, match="Generate and approve"):
         terraform.apply_terraform_plan(reviewed, "wrong-plan", plan, profile)
@@ -98,6 +104,13 @@ def test_apply_uses_exact_saved_plan(monkeypatch, scoped_infrastructure):
         terraform.apply_terraform_plan(reviewed, reviewed.plan_id, plan, profile)
     assert not any(command[0] == "apply" for command in calls)
     plan_path.write_bytes(b"saved planned operations")
+    lock = project_files / ".terraform.lock.hcl"
+    lock.write_bytes(b"changed provider")
+    with pytest.raises(ValueError, match="project Terraform input changed"):
+        terraform.apply_terraform_plan(reviewed, reviewed.plan_id, plan, profile)
+    assert not any(command[0] == "apply" for command in calls)
+    lock.write_bytes(b"locked provider")
     terraform.apply_terraform_plan(reviewed, reviewed.plan_id, plan, profile)
     assert calls[-1] == ("apply", "-input=false", "-no-color", "-lock-timeout=30s", "review.tfplan")
     assert not plan_path.exists()
+    assert lock.read_bytes() == b"locked provider"

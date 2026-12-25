@@ -6,8 +6,29 @@ __pycache__/
 .DS_Store
 .env
 .env.*
-.streamlit/secrets.toml
-output/
-scripts/run_staging_streamlit.sh
+!.env.example
+.ipynb_checkpoints/
 
-.streamlit/deployments.toml
+# Local configuration and credentials
+/.streamlit/secrets*.toml
+/.streamlit/deployments*.toml
+/.credentials/
+/credentials/
+/secrets/
+credentials.json
+application_default_credentials.json
+client_secret*.json
+*service-account*.json
+*service_account*.json
+*api-key*.json
+*api_key*.json
+*.pem
+*.p12
+*.pfx
+*.key
+/scripts/run_staging_streamlit.sh
+
+# Generated artifacts and PowerPoint lock files
+/output/*
+!/output/CloudArchitect-AI-MVP-Submission.pptx
+~$*

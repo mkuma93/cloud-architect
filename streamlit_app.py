@@ -21,6 +21,13 @@ from google.genai.errors import APIError
 from pydantic import ValidationError
 
 from cloud_architect.assessment import LocalTermEmbedding, build_assessment_agent
+from cloud_architect.assessment.access_approval import (
+    AccessReviewStore,
+    access_admin,
+    access_request_text,
+    review_base_url,
+    send_access_request,
+)
 from cloud_architect.assessment.access_checks import verify_workload_apis
 from cloud_architect.assessment.api_enablement import (
     build_api_enablement_plan,
@@ -145,6 +152,8 @@ def run_assessment(
     user_inputs: list[str] | None = None,
     user_input_context: dict[str, str] | None = None,
     progress: Callable[[str], None] | None = None,
+    resume_state: dict | None = None,
+    capture_state: dict | None = None,
 ) -> dict:
     workspace = open_workspace(folder, goal, constraints, greenfield=greenfield)
     project, model = project.strip(), model.strip()
@@ -162,8 +171,15 @@ def run_assessment(
             "user_inputs": user_inputs or [],
             "user_input_context": user_input_context or {},
         }
+        if resume_state is not None:
+            if resume_state.get("workspace") != workspace or resume_state.get("question") != inputs["question"]:
+                raise ValueError("The paused run belongs to a different workspace or question.")
+            inputs = {**resume_state, **inputs, "plan_round": -1, "resuming": True}
+            for transient in ("report", "draft", "draft_error"):
+                inputs.pop(transient, None)
         if progress is None:
-            serialized = agent.invoke(inputs)["report"]
+            final_state = agent.invoke(inputs)
+            serialized = final_state["report"]
         else:
             messages = {
                 "plan_assessment": "Analyzing workspace code and dependencies…",
@@ -172,8 +188,13 @@ def run_assessment(
                 "write_assessment": "Validating the recommendation and evidence…",
             }
             serialized = None
-            for _, updates in agent.stream(inputs, stream_mode="updates", subgraphs=True):
-                for stage, update in updates.items():
+            final_state = {}
+            for namespace, mode, event in agent.stream(inputs, stream_mode=["updates", "values"], subgraphs=True):
+                if mode == "values":
+                    if not namespace:
+                        final_state = event
+                    continue
+                for stage, update in event.items():
                     if stage in messages:
                         progress(messages[stage])
                     if update and "report" in update:
@@ -181,6 +202,8 @@ def run_assessment(
             if serialized is None:
                 raise RuntimeError("The assessment finished without a validated report.")
     report = json.loads(serialized)
+    if capture_state is not None and report.get("status") == "awaiting_input":
+        capture_state.update(final_state)
     report["generation_seconds"] = round(monotonic() - started, 1)
     return report
 
@@ -203,6 +226,34 @@ def _requirement_check(item: dict, apis: dict, iam: dict | None) -> dict | None:
     if item["kind"] == "iam" and iam and item.get("iam_scope") == "project":
         return iam["roles"].get(f"{item.get('iam_role')} | {item.get('iam_member')}")
     return None
+
+
+def _access_review_store() -> AccessReviewStore:
+    default = Path(__file__).resolve().parent / ".streamlit" / "access-reviews.sqlite3"
+    return AccessReviewStore(Path(os.getenv("ACCESS_APPROVAL_DB", str(default))))
+
+
+def show_admin_access_review(token: str) -> None:
+    store = _access_review_store()
+    st.title("Google Cloud access review")
+    request = store.pending_review(token)
+    if request is None:
+        st.info("This review link is unavailable or has already been used.")
+        return
+    st.text(f"Assigned administrator: {request['recipient']}")
+    st.text(request["body"])
+    st.caption("Record the decision here. The requester can then verify the effective access in Google Cloud.")
+    approve, decline = st.columns(2)
+    decision = None
+    if approve.button("Approve access request", type="primary"):
+        decision = "approved"
+    if decline.button("Decline access request"):
+        decision = "declined"
+    if decision:
+        if store.decide(token, decision):
+            st.success(f"Request {decision}.")
+        else:
+            st.warning("This request is no longer pending.")
 
 
 def _access_comparison(item: dict, apis: dict, iam: dict | None) -> dict:
@@ -475,15 +526,29 @@ def show_terraform_workflow(plan: ProvisioningPlan, profile: DeploymentProfile, 
         return
     st.caption(f"Plan state: gs://{profile.terraform_state_bucket} · Application: {profile.application}")
     st.download_button("Download Terraform configuration", config, "main.tf.json", mime="application/json")
+    project_folder = st.session_state.get("assessment_inputs", ("",))[0]
+    if not project_folder:
+        project_folder = st.text_input(
+            "Target application project folder", key=f"terraform_project_folder_{approval_id}",
+            help="Terraform configuration and provider lock will be saved under this project's infra folder.",
+        ).strip()
+    if not project_folder:
+        st.info("Select the target application folder before generating a Terraform plan.")
+        return
+    workspace_root = Path(project_folder).expanduser().resolve()
     key = f"terraform_review_{approval_id}"
     if st.button("Generate Terraform plan", key=f"generate_{key}"):
         st.session_state.pop(key, None)
         try:
             with st.spinner("Planning the reviewed Cloud Deploy pipeline and target…"):
-                st.session_state[key] = prepare_terraform_plan(plan, profile)
-        except (GoogleAuthError, RuntimeError, ValueError) as exc:
+                st.session_state[key] = prepare_terraform_plan(plan, profile, workspace_root)
+        except (GoogleAuthError, OSError, RuntimeError, ValueError) as exc:
             st.error(f"Could not generate the Terraform plan. {exc}")
     if reviewed := st.session_state.get(key):
+        if reviewed.workspace_directory is None or not reviewed.workspace_directory.is_relative_to(workspace_root):
+            st.info("Generate a new plan for the selected target application folder.")
+            return
+        st.caption(f"Terraform files saved in {reviewed.workspace_directory}")
         st.code(reviewed.preview, language="text")
         with st.form(f"apply_terraform_{reviewed.plan_id}", clear_on_submit=True):
             approved = st.checkbox("I approve applying this exact Terraform plan.")
@@ -495,7 +560,7 @@ def show_terraform_workflow(plan: ProvisioningPlan, profile: DeploymentProfile, 
             try:
                 with st.spinner("Applying the saved Terraform plan…"):
                     apply_terraform_plan(reviewed, reviewed.plan_id, plan, profile)
-            except (GoogleAuthError, RuntimeError, ValueError) as exc:
+            except (GoogleAuthError, OSError, RuntimeError, ValueError) as exc:
                 st.error(f"Terraform apply could not be confirmed. {exc} Generate a fresh plan before retrying.")
             else:
                 st.session_state[f"pipeline_handoff_{approval_id}"] = (plan, True)
@@ -562,6 +627,8 @@ def show_provisioning_review(
             else:
                 st.caption("The administrator must configure a dedicated pipeline execution account.")
         services = PROVISIONING_APIS[platform]
+        if profile and profile.progressive_delivery:
+            services = (*services, "monitoring.googleapis.com")
         scope = (project, platform)
         verification_key = f"provision_api_{approval_id}"
         if st.button("Check provisioning API", disabled=not project, key=f"check_provision_{approval_id}"):
@@ -637,6 +704,7 @@ def show_provisioning_review(
                 pipeline_run=pipeline_run,
                 cloud_deploy_runner=profile.runner if profile else None,
                 cloud_deploy_artifact_bucket=profile.artifact_bucket if profile else None,
+                progressive_delivery=profile.progressive_delivery if profile else None,
             )
         except ValidationError as exc:
             for error in exc.errors(include_input=False, include_context=False, include_url=False):
@@ -645,11 +713,15 @@ def show_provisioning_review(
         except ValueError as exc:
             st.error(str(exc))
             return
-        if profile and st.radio(
-            "Provisioning method", ("Google Cloud API", "Terraform"), horizontal=True,
-            key=f"provisioning_method_{approval_id}",
-        ) == "Terraform":
+        if platform == "cloud_deploy" and profile:
             show_terraform_workflow(plan, profile, approval_id)
+            return
+        if not pipeline_run:
+            st.info(
+                "Persistent infrastructure requires Terraform. Configure a Cloud Deploy profile "
+                "with a Terraform state bucket for Cloud Run delivery infrastructure. "
+                "Other persistent resource types need a supported Terraform configuration before this app can create them."
+            )
             return
         st.json(plan.operations())
         st.download_button(
@@ -673,45 +745,20 @@ def show_provisioning_review(
             return
         receipt_key = f"provision_receipt_{plan.id}"
         with st.form(f"provision_{plan.id}", clear_on_submit=True):
-            if pipeline_run:
-                approval = st.checkbox("I approve running this exact pipeline with the displayed inputs and execution account.")
-                apply = st.form_submit_button("Submit approved pipeline run")
-            else:
-                approval = st.checkbox("I approve creating exactly these resources in the displayed project and region.")
-                apply = st.form_submit_button("Create approved resources")
+            approval = st.checkbox("I approve running this exact pipeline with the displayed inputs and execution account.")
+            apply = st.form_submit_button("Submit approved pipeline run")
         if apply and not approval:
             st.warning("Approve this exact plan before provisioning.")
         elif apply:
             try:
-                with st.spinner("Running the infrastructure sandbox and provisioning the approved resources…"):
+                with st.spinner("Submitting the approved pipeline run…"):
                     receipts = provision_reviewed_plan(plan, plan.id)
             except (GoogleAuthError, RuntimeError, ValueError) as exc:
                 st.error(f"Provisioning could not be confirmed: {exc}")
             else:
                 st.session_state[receipt_key] = receipts
-                if plan.platform == "cloud_deploy":
-                    required = {operation["name"] for operation in plan.operations()}
-                    ready = {
-                        item["resource"] for item in receipts if item["status"] in {"Created", "Already present"}
-                    }
-                    if required <= ready:
-                        st.session_state[f"pipeline_handoff_{approval_id}"] = (plan, True)
-                        st.rerun()
-                    else:
-                        st.session_state[f"pipeline_handoff_{approval_id}"] = (plan, False)
-                        st.rerun()
         if receipts := st.session_state.get(receipt_key):
             st.table(receipts)
-            if plan.platform == "cloud_deploy" and st.button(
-                "Continue to release and rollout", key=f"resume_provision_{plan.id}",
-            ):
-                required = {operation["name"] for operation in plan.operations()}
-                confirmed = {
-                    item["resource"] for item in receipts if item["status"] in {"Created", "Already present"}
-                }
-                st.session_state[f"pipeline_handoff_{approval_id}"] = (plan, required <= confirmed)
-                st.session_state[f"show_release_view_{approval_id}"] = True
-                st.rerun()
 
 
 def show_artifact_preparation(
@@ -1023,6 +1070,9 @@ def show_deployment_review(approved: str) -> None:
             return
         approval_id = sha256(f"{approval_id}/{profile.id}".encode()).hexdigest()
         st.caption(f"Configured service: {profile.cloud_run_service} · Pipeline and target: {profile.pipeline}")
+        if policy := profile.progressive_delivery:
+            percentages = ", ".join(f"{value}%" for value in policy.percentages)
+            st.caption(f"Canary traffic phases: {percentages}, then 100% after verification and analysis.")
     if target["unresolved_requirements"]:
         st.warning(f"Unresolved deployment requirements for {selected['id']}")
         for number, requirement in enumerate(target["unresolved_requirements"], start=1):
@@ -1047,23 +1097,8 @@ def show_deployment_review(approved: str) -> None:
     if not destination and handoff:
         plan, ready = handoff
         if not ready:
-            st.info("Cloud Deploy infrastructure is still provisioning. Continue the approved plan to verify or finish creating its pipeline and target.")
-            receipt_key = f"provision_receipt_{plan.id}"
-            if st.button("Continue approved infrastructure setup", key=f"continue_provision_{plan.id}"):
-                try:
-                    with st.spinner("Checking the pipeline and target and completing the approved setup…"):
-                        receipts = provision_reviewed_plan(plan, plan.id)
-                    st.session_state[receipt_key] = receipts
-                    confirmed = {
-                        item["resource"] for item in receipts if item["status"] in {"Created", "Already present"}
-                    }
-                    if {operation["name"] for operation in plan.operations()} <= confirmed:
-                        st.session_state[f"pipeline_handoff_{approval_id}"] = (plan, True)
-                        st.rerun()
-                except (GoogleAuthError, RuntimeError, ValueError) as exc:
-                    st.error(f"Could not continue approved infrastructure setup: {exc}")
-            if receipts := st.session_state.get(receipt_key):
-                st.table(receipts)
+            st.info("Review existing pipeline and target resources before managing them through Terraform.")
+            show_provisioning_review(report, approval_id, selected, profile=profile)
             return
         pipeline = next(
             operation["name"] for operation in plan.operations() if "/deliveryPipelines/" in operation["name"]
@@ -1158,6 +1193,10 @@ def show_deployment_review(approved: str) -> None:
                     st.error(f"Could not verify the rollout: {exc}")
             if status := st.session_state.get(status_key):
                 st.text(f"Rollout state: {status['state']}")
+                if phases := status.get("phases"):
+                    st.table(phases)
+                if operations := status.get("automation"):
+                    st.json(operations)
                 if status.get("verified"):
                     st.success("Cloud Deploy succeeded and the expected Cloud Run revision is ready.")
                 elif status["state"] == "SUCCEEDED":
@@ -1222,9 +1261,23 @@ def show_report(report: dict) -> None:
         "Current state", "Proposed state", "Access needed", "Architecture review", "Evidence", "Verification",
     ])
     with access:
+        if inventory := report.get("resource_inspection"):
+            with st.expander(f"Discovered buckets in {inventory['project']}"):
+                if gap := inventory.get("gap"):
+                    st.warning(gap)
+                for bucket in inventory["buckets"]:
+                    st.text(f"{bucket['name']} · {bucket.get('location') or 'Location unknown'}")
+                    if references := bucket["workspace_references"]:
+                        st.caption("Referenced in " + ", ".join(
+                            f"{reference['file']}:{reference['line']}" for reference in references
+                        ))
+                    if status := bucket.get("iam_status"):
+                        st.caption(status)
+                    if bindings := bucket.get("direct_bindings"):
+                        st.json(bindings)
         targets = report.get("cloud_run_targets", [])
         kinds = {item["kind"] for item in report.get("access_requirements", [])}
-        if targets or kinds & {"api", "iam"}:
+        if targets or kinds:
             st.caption(
                 "Enter the project where this application runs or will be deployed. "
                 "Use the project from the left panel if it also hosts your application."
@@ -1344,6 +1397,57 @@ def show_report(report: dict) -> None:
                 action = check.get("next_step") if check else next_step
                 if action:
                     st.caption(action)
+                project = verification.get("project")
+                request_key = (
+                    project, item["kind"], item.get("api_service"), item["resource"],
+                    item.get("iam_role"), item.get("iam_member"), item["identity"],
+                    item["access_needed"], item.get("iam_scope"),
+                )
+                requests = st.session_state.setdefault("access_review_requests", {})
+                if request_id := requests.get(request_key):
+                    review_status = _access_review_store().status(request_id)
+                    if review_status == "approved":
+                        st.info("Admin approved the request. Verify the project's access to confirm the grant.")
+                        if st.button("Verify approved access", key=f"verify-admin-access-{number}"):
+                            fresh = verify_assessment_requirements(report, project, {})
+                            fresh_check = _requirement_check(item, fresh.get("apis", {}), fresh.get("iam"))
+                            if fresh_check and fresh_check["status"] in {"Confirmed", "Direct binding found"}:
+                                st.success("Admin approval recorded and requested access confirmed in Google Cloud.")
+                            else:
+                                st.warning("Admin approval recorded. The requested access is still unverified.")
+                    elif review_status == "declined":
+                        st.warning("The administrator declined this request.")
+                    elif review_status == "pending":
+                        st.info("Awaiting administrator decision.")
+                        st.button("Refresh approval status", key=f"refresh-admin-access-{number}")
+                    else:
+                        st.caption("This request expired. You can submit a new request.")
+                        if st.button("Clear expired request", key=f"clear-admin-access-{number}"):
+                            requests.pop(request_key, None)
+                            st.rerun()
+                elif project and status in {"Disabled", "No direct binding found", "Couldn’t verify", "Not checked"}:
+                    service = item.get("api_service") or item["resource"]
+                    try:
+                        admin = access_admin(Path(__file__).resolve().with_name("config.yaml"), service)
+                    except ValueError as exc:
+                        st.error(str(exc))
+                    else:
+                        if admin is None:
+                            st.caption("Set the administrator for this service in the app’s config.yaml.")
+                        else:
+                            body = access_request_text(project, item, status)
+                            st.text(f"Access review recipient: {admin}")
+                            st.text(body)
+                            if st.button("Email admin for access review", key=f"email-access-{number}"):
+                                try:
+                                    url = review_base_url()
+                                    request_id, token = _access_review_store().create(admin, body)
+                                    send_access_request(admin, f"{body}\n\nReview request: {url}?access_review={token}")
+                                except (ValueError, RuntimeError) as exc:
+                                    st.error(str(exc))
+                                else:
+                                    requests[request_key] = request_id
+                                    st.rerun()
     with current_state:
         if verification:
             st.subheader("What we verified")
@@ -1592,6 +1696,9 @@ def main() -> None:
     if (Path(__file__).resolve().parent / ".streamlit" / "secrets.toml").is_file():
         # Accessing Streamlit secrets loads root-level server settings into the environment.
         st.secrets.get("ASSESSMENT_DEPLOYER_SERVICE_ACCOUNT")
+    if token := st.query_params.get("access_review"):
+        show_admin_access_review(token)
+        return
     st.title("CloudArchitect AI")
     st.caption("Assess an existing application or propose an initial GCP architecture.")
     inputs, content = st.columns([1, 2])
@@ -1692,6 +1799,7 @@ def main() -> None:
         answer_only: bool = False, greenfield: bool = False,
         prior_verification: dict | None = None,
         conversation_update: bool = False,
+        resume_planner: bool = False,
         issue_context: tuple[str, str] | None = None,
     ) -> bool:
         try:
@@ -1719,6 +1827,7 @@ def main() -> None:
             else:
                 if brave_key_error:
                     raise ValueError(brave_key_error)
+                paused_state = {}
                 with st.status("Planning the architecture assessment…", expanded=False) as progress:
                     report = run_assessment(
                         folder, goal, question, constraints, project, model,
@@ -1729,6 +1838,8 @@ def main() -> None:
                             st.session_state.get("conversation_input_context", {}) if conversation_update else {}
                         ),
                         progress=lambda message: progress.update(label=message),
+                        resume_state=st.session_state.get("paused_assessment") if resume_planner else None,
+                        capture_state=paused_state,
                     )
                     progress.update(label=f"Assessment ready in {report['generation_seconds']:g} seconds", state="complete")
         except ValueError as exc:
@@ -1781,10 +1892,18 @@ def main() -> None:
                 st.session_state["conversation"].extend([("user", question), ("assistant", message)])
                 return True
             st.session_state["assessment_report"] = report
+            if paused_state:
+                st.session_state["paused_assessment"] = paused_state
+            else:
+                st.session_state.pop("paused_assessment", None)
             st.session_state["proposal_version"] = st.session_state.get("proposal_version", 0) + 1
             if not conversation_update:
                 st.session_state["conversation"].append(("user", question or goal))
-            st.session_state["conversation"].append(("assistant", report["summary"]))
+                st.session_state["conversation_start"] = 1 if report.get("status") == "awaiting_input" else 2
+            message = report["summary"]
+            if report.get("status") == "awaiting_input":
+                message = format_input_request(report["input_request"])
+            st.session_state["conversation"].append(("assistant", message))
             return True
         return False
 
@@ -1793,7 +1912,7 @@ def main() -> None:
             "assessment_report", "assessment_inputs", "conversation", "approved_assessment",
             "proposal_version", "archify_views", "conversation_inputs", "conversation_update",
             "conversation_input_context",
-            "pending_issue_reply", "inline_issue_replies",
+            "pending_issue_reply", "inline_issue_replies", "paused_assessment",
         ):
             st.session_state.pop(key, None)
 
@@ -1803,7 +1922,7 @@ def main() -> None:
                 "assessment_report", "assessment_inputs", "approved_assessment", "proposal_version",
                 "archify_views", "conversation_inputs", "conversation_update",
                 "conversation_input_context",
-                "pending_issue_reply", "inline_issue_replies",
+                "pending_issue_reply", "inline_issue_replies", "paused_assessment",
             ):
                 st.session_state.pop(key, None)
             st.session_state["conversation"] = []
@@ -1827,15 +1946,39 @@ def main() -> None:
                         st.session_state.setdefault("inline_issue_replies", {})[issue_key] = (
                             st.session_state.pop("last_conversation_reply")
                         )
-                question_text = st.chat_input(
-                    "Ask a question, add details, or request a change", key="architecture_chat",
+                current_report = st.session_state.get("assessment_report") or {}
+                awaiting_input = current_report.get("status") == "awaiting_input"
+                placeholder = (
+                    "Reply to the Planner or tell it what you don’t know"
+                    if awaiting_input else "Ask a question, add details, or request a change"
                 )
+                question_text = st.chat_input(placeholder, key="architecture_chat")
                 if question_text and question_text.strip():
-                    assess(
-                        active_folder, active_goal, question_text.strip(), active_constraints,
-                        active_project, active_model, answer_only=True,
-                    )
-                if pending := st.session_state.get("conversation_update"):
+                    answer = question_text.strip()
+                    if awaiting_input:
+                        request = current_report["input_request"]
+                        prior = st.session_state.get("conversation_inputs", [])
+                        st.session_state["conversation_inputs"] = list(dict.fromkeys([*prior, answer]))[-16:]
+                        context = st.session_state.get("conversation_input_context", {})
+                        st.session_state["conversation_input_context"] = {
+                            **context, answer: request["question"],
+                        }
+                        st.session_state["conversation"].append(("user", answer))
+                        if assess(
+                            active_folder, active_goal, current_report.get("original_question", ""), active_constraints,
+                            active_project, active_model, greenfield=current_report.get("greenfield", False),
+                            prior_verification=current_report.get("access_verification"), conversation_update=True,
+                            resume_planner=True,
+                        ):
+                            st.session_state.pop("approved_assessment", None)
+                            st.session_state.pop("conversation_update", None)
+                            st.rerun()
+                    else:
+                        assess(
+                            active_folder, active_goal, answer, active_constraints,
+                            active_project, active_model, answer_only=True,
+                        )
+                if not awaiting_input and (pending := st.session_state.get("conversation_update")):
                     request, change = pending
                     st.caption(change)
                     if st.button("Update proposal from conversation"):
@@ -1859,13 +2002,16 @@ def main() -> None:
                             st.session_state.pop("inline_issue_replies", None)
                             st.rerun()
             with thread:
-                for role, message in st.session_state["conversation"][2:]:
+                for role, message in st.session_state["conversation"][st.session_state.get("conversation_start", 2):]:
                     with st.chat_message(role):
                         st.text(message)
 
         with results_panel:
             report = st.session_state.get("assessment_report")
-            if report:
+            if report and report.get("status") == "awaiting_input":
+                st.header("Assessment needs input")
+                st.info("Reply in Architecture conversation to continue the assessment.")
+            elif report:
                 version = st.session_state["proposal_version"]
                 st.header("Architecture proposal")
                 approved = st.session_state.get("approved_assessment")
